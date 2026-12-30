@@ -43,7 +43,7 @@ struct ChipEncoder {
     ConfiguredInferModel configured_model;
     ConfiguredInferModel::Bindings bindings;
     std::map<std::string, std::unique_ptr<PageBuffer>> inputs;
-    std::unique_ptr<PageBuffer> output;
+    std::map<std::string, std::unique_ptr<PageBuffer>> outputs;
 };
 
 namespace {
@@ -58,9 +58,9 @@ hailo_status open_encoder(ChipEncoder &encoder, const uint8_t *hef, size_t hef_s
     for (const auto &name : encoder.model->get_input_names()) {
         encoder.model->input(name)->set_format_type(HAILO_FORMAT_TYPE_FLOAT32);
     }
-    auto output = encoder.model->output();
-    if (!output) return output.status();
-    output->set_format_type(HAILO_FORMAT_TYPE_FLOAT32);
+    for (const auto &name : encoder.model->get_output_names()) {
+        encoder.model->output(name)->set_format_type(HAILO_FORMAT_TYPE_FLOAT32);
+    }
 
     auto configured_model = encoder.model->configure();
     if (!configured_model) return configured_model.status();
@@ -76,9 +76,14 @@ hailo_status open_encoder(ChipEncoder &encoder, const uint8_t *hef, size_t hef_s
         if (status != HAILO_SUCCESS) return status;
         encoder.inputs[name] = std::move(buffer);
     }
-    encoder.output = std::make_unique<PageBuffer>(output->get_frame_size());
-    if (encoder.output->address == MAP_FAILED) return HAILO_OUT_OF_HOST_MEMORY;
-    return encoder.bindings.output()->set_buffer(MemoryView(encoder.output->address, encoder.output->frame_size));
+    for (const auto &name : encoder.model->get_output_names()) {
+        auto buffer = std::make_unique<PageBuffer>(encoder.model->output(name)->get_frame_size());
+        if (buffer->address == MAP_FAILED) return HAILO_OUT_OF_HOST_MEMORY;
+        const auto status = encoder.bindings.output(name)->set_buffer(MemoryView(buffer->address, buffer->frame_size));
+        if (status != HAILO_SUCCESS) return status;
+        encoder.outputs[name] = std::move(buffer);
+    }
+    return HAILO_SUCCESS;
 }
 
 }  // namespace
@@ -102,9 +107,13 @@ float *chip_encoder_input(ChipEncoder *encoder, const char *name, size_t *length
     return static_cast<float *>(found->second->address);
 }
 
-const float *chip_encoder_output(ChipEncoder *encoder, size_t *length) {
-    *length = encoder->output->frame_size / sizeof(float);
-    return static_cast<const float *>(encoder->output->address);
+// Returns null if the model has no output of this name. An empty name means the model's only output.
+const float *chip_encoder_output(ChipEncoder *encoder, const char *name, size_t *length) {
+    const bool only_output = *name == '\0' && encoder->outputs.size() == 1;
+    const auto found = only_output ? encoder->outputs.begin() : encoder->outputs.find(name);
+    if (found == encoder->outputs.end()) return nullptr;
+    *length = found->second->frame_size / sizeof(float);
+    return static_cast<const float *>(found->second->address);
 }
 
 int chip_encoder_run(ChipEncoder *encoder) {

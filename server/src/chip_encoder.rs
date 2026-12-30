@@ -10,7 +10,7 @@ unsafe extern "C" {
     fn chip_encoder_open(hef: *const u8, hef_size: usize, status: *mut c_int) -> *mut ChipEncoderHandle;
     fn chip_encoder_close(encoder: *mut ChipEncoderHandle);
     fn chip_encoder_input(encoder: *mut ChipEncoderHandle, name: *const c_char, length: *mut usize) -> *mut f32;
-    fn chip_encoder_output(encoder: *mut ChipEncoderHandle, length: *mut usize) -> *const f32;
+    fn chip_encoder_output(encoder: *mut ChipEncoderHandle, name: *const c_char, length: *mut usize) -> *const f32;
     fn chip_encoder_run(encoder: *mut ChipEncoderHandle) -> c_int;
     fn hailo_status_text(status: c_int) -> *const c_char;
 }
@@ -39,20 +39,25 @@ impl ChipEncoder {
         Ok(unsafe { std::slice::from_raw_parts_mut(values, length) })
     }
 
-    fn run_once(&mut self) -> Result<&[f32], String> {
+    fn run_once(&mut self, output_name: &str) -> Result<&[f32], String> {
+        let c_name = CString::new(output_name).map_err(|error| error.to_string())?;
         let status = unsafe { chip_encoder_run(self.0) };
         if status != 0 {
             return Err(hailo_error("running the encoder", status));
         }
         let mut length = 0;
-        let values = unsafe { chip_encoder_output(self.0, &mut length) };
+        let values = unsafe { chip_encoder_output(self.0, c_name.as_ptr(), &mut length) };
+        if values.is_null() {
+            return Err(format!("the compiled model has no output {output_name}"));
+        }
         Ok(unsafe { std::slice::from_raw_parts(values, length) })
     }
 
+    /// The output of this name; an empty name means the model's only output.
     /// Runs the inputs twice: HailoRT can report success for a run whose output is wrong.
-    pub fn hidden_states(&mut self) -> Result<Vec<f32>, String> {
-        let first_run = self.run_once()?.to_vec();
-        if self.run_once()? != first_run.as_slice() {
+    pub fn hidden_states(&mut self, output_name: &str) -> Result<Vec<f32>, String> {
+        let first_run = self.run_once(output_name)?.to_vec();
+        if self.run_once(output_name)? != first_run.as_slice() {
             return Err("two runs of the same input gave different hidden states".into());
         }
         if first_run.iter().all(|value| *value == 0.0) {

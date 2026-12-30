@@ -3,12 +3,13 @@ transformer layers of its decision head.
 
 Inputs: word_rows [1, tokens, hidden] are the word-embedding rows. The two attention biases
 [1, heads, tokens, tokens] are 0 for a key a query may read and DROPPED_KEY_BIAS for any other.
-Output: the hidden states Laya's scorer reads, [1, tokens, hidden].
+Outputs, both [1, tokens, hidden]: decision_inputs, which the decision layers read, and hidden_states,
+which Laya's scorer reads. With decision_inputs the decision layers can run, and be retrained, elsewhere.
 """
 import torch
 from torch import nn
 
-DROPPED_KEY_BIAS = -100.0
+DROPPED_KEY_BIAS = -40.0
 CHOICE_QUESTION_TYPE = 0
 
 
@@ -143,7 +144,7 @@ class DecisionLayer(nn.Module):
 
 
 class FixedLengthLaya(nn.Module):
-    """For choice questions only: the question type is a constant of the graph."""
+    """Every question gets the embedding of choice questions: the type is a constant of the graph."""
 
     def __init__(self, decision_model, tokens):
         super().__init__()
@@ -162,7 +163,8 @@ class FixedLengthLaya(nn.Module):
         states = self.embedding_norm(word_rows)
         for layer in self.encoder_layers:
             states = layer(states, full_attention_bias, local_attention_bias)
-        states = self.final_norm(states) + self.choice_question_row
+        decision_inputs = self.final_norm(states) + self.choice_question_row
+        states = decision_inputs
         for layer in self.decision_layers:
             states = layer(states, full_attention_bias)
-        return states
+        return decision_inputs, states

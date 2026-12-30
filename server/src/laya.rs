@@ -1,4 +1,4 @@
-//! Laya's choice questions: its prompt, and its scorer on the encoder's hidden states.
+//! Laya's choice and yes/no (`noul`) questions: their prompt, and its scorer on the encoder's hidden states.
 //! Both follow laya 0.7.1 (`common.py`), so that answers match the original's.
 use crate::chip_encoder::ChipEncoder;
 use safetensors::{Dtype, SafeTensors};
@@ -9,7 +9,8 @@ use std::io::{self, Write};
 use std::ops::Range;
 use tokenizers::{EncodeOptions, Tokenizer};
 
-const DROPPED_KEY_BIAS: f32 = -100.0;
+/// For model files whose config has no `dropped_key_bias`.
+const DEFAULT_DROPPED_KEY_BIAS: f64 = -100.0;
 const LAYER_NORM_EPSILON: f32 = 1e-5;
 const MAX_OPTION_TOKENS: usize = 48;
 const MIN_INSTRUCTION_BUDGET: usize = 16;
@@ -26,12 +27,15 @@ struct Config {
     hidden: usize,
     heads: usize,
     local_window: usize,
+    dropped_key_bias: f32,
     max_question_tokens: usize,
     temperature: f32,
     temperature_by_options: Map<String, Value>,
     word_rows_input: String,
     full_attention_bias_input: String,
     local_attention_bias_input: String,
+    /// Empty for model files with one output.
+    hidden_states_output: String,
 }
 
 /// Row-major weights of a dense layer, [outputs, inputs].
@@ -78,12 +82,14 @@ fn read_config(metadata: &std::collections::HashMap<String, String>) -> Result<C
         hidden: number("hidden")?,
         heads: number("heads")?,
         local_window: number("local_window")?,
+        dropped_key_bias: config["dropped_key_bias"].as_f64().unwrap_or(DEFAULT_DROPPED_KEY_BIAS) as f32,
         max_question_tokens: number("max_question_tokens")?,
         temperature: config["temperature"].as_f64().ok_or("config has no temperature")? as f32,
         temperature_by_options: config["temperature_by_options"].as_object().cloned().unwrap_or_default(),
         word_rows_input: string("word_rows_input")?,
         full_attention_bias_input: string("full_attention_bias_input")?,
         local_attention_bias_input: string("local_attention_bias_input")?,
+        hidden_states_output: string("hidden_states_output").unwrap_or_default(),
     })
 }
 
@@ -190,13 +196,63 @@ fn rounded(value: f32) -> f64 {
     (f64::from(value) * 1e4).round() / 1e4
 }
 
-fn options_bucket(options: usize) -> &'static str {
-    match options {
-        0..=2 => "choice:2",
-        3..=5 => "choice:3-5",
-        6..=10 => "choice:6-10",
-        _ => "choice:11+",
-    }
+/// The key of a question's temperature in `temperature_by_options`.
+fn temperature_key(question_type: &str, options: usize) -> String {
+    let options_range = match options {
+        0..=2 => "2",
+        3..=5 => "3-5",
+        6..=10 => "6-10",
+        _ => "11+",
+    };
+    format!("{question_type}:{options_range}")
+}
+
+fn has_text(description: &Value) -> bool {
+    !description.is_null() && description != ""
+}
+
+fn choice_option_texts(criteria: &Map<String, Value>) -> Vec<String> {
+    criteria
+        .iter()
+        .map(|(label, description)| {
+            if has_text(description) { format!("{label}: {}", json_text(description)) } else { label.clone() }
+        })
+        .collect()
+}
+
+/// The two options of a yes/no question: false, then true.
+fn noul_option_texts(criteria: &Value) -> Vec<String> {
+    [("false", "no, the statement does not hold"), ("true", "yes, the statement holds")]
+        .into_iter()
+        .map(|(label, default_description)| {
+            let description = &criteria[label];
+            let text = if has_text(description) { json_text(description) } else { default_description.to_string() };
+            format!("{label}: {text}")
+        })
+        .collect()
+}
+
+fn choice_answer(criteria: &Map<String, Value>, probabilities: &[f32]) -> Value {
+    let chosen = probabilities.iter().position(|p| *p == largest(probabilities)).expect("a largest probability");
+    json!({
+        "type": "choice",
+        "choice": criteria.keys().nth(chosen),
+        "probabilities": criteria.keys().cloned().zip(probabilities.iter().map(|p| json!(rounded(*p)))).collect::<Map<_, _>>(),
+        "confidence": rounded(entropy_confidence(probabilities)),
+        "answer_confidence": rounded(largest(probabilities)),
+        "x_jev_confidence": rounded(jev_confidence(probabilities)),
+    })
+}
+
+/// `noul` is the probability of true.
+fn noul_answer(probabilities: &[f32]) -> Value {
+    json!({
+        "type": "noul",
+        "noul": rounded(probabilities[1]),
+        "confidence": rounded(largest(probabilities)),
+        "answer_confidence": rounded(largest(probabilities)),
+        "x_jev_confidence": rounded(jev_confidence(probabilities)),
+    })
 }
 
 impl<'file> Laya<'file> {
@@ -235,16 +291,17 @@ impl<'file> Laya<'file> {
         Ok(encodings.map_err(|error| AnswerError::Inference(error.to_string()))?[0].ids().to_vec())
     }
 
-    /// [CLS] choice question: instructions [SEP] [MASK] option [MASK] option ... [SEP] state [SEP]
-    fn prompt(&self, state: &str, instructions: &str, criteria: &Map<String, Value>) -> Result<Prompt, AnswerError> {
+    /// [CLS] type question: instructions [SEP] [MASK] option [MASK] option ... [SEP] state [SEP]
+    fn prompt(
+        &self,
+        state: &str,
+        question_type: &str,
+        instructions: &str,
+        option_texts: &[String],
+    ) -> Result<Prompt, AnswerError> {
         let budget = self.config.max_question_tokens;
         let mut options = Vec::new();
-        for (label, description) in criteria {
-            let text = match description {
-                Value::Null => label.clone(),
-                Value::String(text) if text.is_empty() => label.clone(),
-                description => format!("{label}: {}", json_text(description)),
-            };
+        for text in option_texts {
             let mut option = self.token_ids(&format!(" {text}"))?;
             option.truncate(MAX_OPTION_TOKENS);
             option.insert(0, self.mask_token);
@@ -255,7 +312,7 @@ impl<'file> Laya<'file> {
             let tokens_per_option = ((budget - MIN_INSTRUCTION_BUDGET) / options.len()).max(4);
             options.iter_mut().for_each(|option| option.truncate(tokens_per_option));
         }
-        let mut question = self.token_ids(&format!("choice question: {instructions}"))?;
+        let mut question = self.token_ids(&format!("{question_type} question: {instructions}"))?;
         question.truncate(budget.saturating_sub(option_tokens(&options)).max(8));
 
         let mut token_ids = vec![self.cls_token];
@@ -289,7 +346,7 @@ impl<'file> Laya<'file> {
     }
 
     fn write_chip_inputs(&mut self, token_ids: &[u32]) -> Result<(), String> {
-        let Config { tokens, hidden, heads, local_window, .. } = self.config;
+        let Config { tokens, hidden, heads, local_window, dropped_key_bias, .. } = self.config;
         let word_embeddings = self.word_embeddings;
         // Positions past the prompt repeat its first token, as in calibration.
         let rows: Vec<_> = (0..tokens)
@@ -315,7 +372,7 @@ impl<'file> Laya<'file> {
                 for keys in keys_of_heads.chunks_exact_mut(tokens) {
                     for (key, value) in keys.iter_mut().enumerate() {
                         let readable = key < token_ids.len() && key.abs_diff(query) <= window;
-                        *value = if readable { 0.0 } else { DROPPED_KEY_BIAS };
+                        *value = if readable { 0.0 } else { dropped_key_bias };
                     }
                 }
             }
@@ -323,37 +380,33 @@ impl<'file> Laya<'file> {
         Ok(())
     }
 
-    fn choice_answer(&mut self, criteria: &Map<String, Value>, prompt: &Prompt) -> Result<Value, String> {
+    /// What the scorer reads: the hidden state at the marker of each option.
+    fn option_states(&mut self, prompt: &Prompt) -> Result<Vec<Vec<f32>>, String> {
         self.write_chip_inputs(&prompt.token_ids)?;
-        let hidden_states = self.encoder.hidden_states()?;
+        let hidden_states = self.encoder.hidden_states(&self.config.hidden_states_output)?;
         let hidden = self.config.hidden;
         if hidden_states.len() != self.config.tokens * hidden {
             return Err(format!("the encoder returned {} values", hidden_states.len()));
         }
+        let state_at = |position: &usize| hidden_states[position * hidden..(position + 1) * hidden].to_vec();
+        Ok(prompt.option_positions.iter().map(state_at).collect())
+    }
+
+    fn option_probabilities(&self, question_type: &str, option_states: &[Vec<f32>]) -> Result<Vec<f32>, String> {
         let temperature = self
             .config
             .temperature_by_options
-            .get(options_bucket(criteria.len()))
+            .get(&temperature_key(question_type, option_states.len()))
             .and_then(Value::as_f64)
             .map_or(self.config.temperature, |temperature| temperature as f32);
-        let logits: Vec<f32> = prompt
-            .option_positions
-            .iter()
-            .map(|position| self.scorer.logit(&hidden_states[position * hidden..(position + 1) * hidden]) / temperature)
-            .collect();
+        let logits: Vec<f32> = option_states.iter().map(|state| self.scorer.logit(state) / temperature).collect();
+        if logits.iter().any(|logit| !logit.is_finite()) {
+            return Err("the scores are not numbers".into());
+        }
         let largest_logit = largest(&logits);
         let shares: Vec<f32> = logits.iter().map(|logit| (logit - largest_logit).exp()).collect();
         let total: f32 = shares.iter().sum();
-        let probabilities: Vec<f32> = shares.iter().map(|share| share / total).collect();
-        let chosen = probabilities.iter().position(|p| *p == largest(&probabilities)).ok_or("the scores are not numbers")?;
-        Ok(json!({
-            "type": "choice",
-            "choice": criteria.keys().nth(chosen),
-            "probabilities": criteria.keys().cloned().zip(probabilities.iter().map(|p| json!(rounded(*p)))).collect::<Map<_, _>>(),
-            "confidence": rounded(entropy_confidence(&probabilities)),
-            "answer_confidence": rounded(largest(&probabilities)),
-            "x_jev_confidence": rounded(jev_confidence(&probabilities)),
-        }))
+        Ok(shares.iter().map(|share| share / total).collect())
     }
 
     /// The body of a `POST /v1/systemone` response.
@@ -364,16 +417,31 @@ impl<'file> Laya<'file> {
         let state = json_text(request.get("state").ok_or(invalid("the request needs a 'state'".into()))?);
         let (mut answers, mut input_tokens, mut dropped_state_tokens) = (Map::new(), 0, 0);
         for (id, question) in questions {
-            if question["type"] != "choice" {
-                return Err(invalid(format!("question '{id}': this server answers only questions of type 'choice'")));
-            }
-            let instructions = json_text(&question["instructions"]);
-            let criteria = question["criteria"].as_object().filter(|criteria| !criteria.is_empty());
-            let criteria = criteria.ok_or(invalid(format!("question '{id}' needs a 'criteria' object")))?;
-            let prompt = self.prompt(&state, &instructions, criteria)?;
+            let question_type = question["type"].as_str().unwrap_or_default();
+            let criteria = &question["criteria"];
+            let option_texts = match question_type {
+                "choice" => criteria.as_object().map(choice_option_texts).filter(|texts| !texts.is_empty()),
+                "noul" if !question["labels"].is_null() => {
+                    return Err(invalid(format!("question '{id}': this server does not support 'labels'")));
+                }
+                "noul" => (criteria.is_null() || criteria.is_object()).then(|| noul_option_texts(criteria)),
+                _ => return Err(invalid(format!("question '{id}': this server answers only types 'choice' and 'noul'"))),
+            };
+            let option_texts = option_texts.ok_or(invalid(format!("question '{id}' needs a 'criteria' object")))?;
+            let prompt = self.prompt(&state, question_type, &json_text(&question["instructions"]), &option_texts)?;
             input_tokens += prompt.token_ids.len();
             dropped_state_tokens = dropped_state_tokens.max(prompt.dropped_state_tokens);
-            answers.insert(id.clone(), self.choice_answer(criteria, &prompt).map_err(AnswerError::Inference)?);
+            let option_states = self.option_states(&prompt).map_err(AnswerError::Inference)?;
+            let probabilities =
+                self.option_probabilities(question_type, &option_states).map_err(AnswerError::Inference)?;
+            let mut answer = match criteria.as_object() {
+                Some(criteria) if question_type == "choice" => choice_answer(criteria, &probabilities),
+                _ => noul_answer(&probabilities),
+            };
+            if request["option_states"] == true {
+                answer["option_states"] = json!(option_states);
+            }
+            answers.insert(id.clone(), answer);
         }
         Ok(json!({
             "model": self.config.model_name,
@@ -397,5 +465,12 @@ mod tests {
         let state = json!({"article": "Zürich \"wins\"\n", "tags": ["a", 1, null], "empty": {}});
         assert_eq!(json_text(&state), r#"{"article": "Zürich \"wins\"\n", "tags": ["a", 1, null], "empty": {}}"#);
         assert_eq!(json_text(&json!("plain text")), "plain text");
+    }
+
+    #[test]
+    fn noul_options_are_worded_as_laya_does() {
+        let default_texts = ["false: no, the statement does not hold", "true: yes, the statement holds"];
+        assert_eq!(noul_option_texts(&Value::Null), default_texts);
+        assert_eq!(noul_option_texts(&json!({"true": "fraud", "false": ""})), [default_texts[0], "true: fraud"]);
     }
 }

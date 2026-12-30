@@ -42,6 +42,8 @@ export_folder, compiled_encoder, output_file = map(Path, sys.argv[1:])
 config = json.loads((export_folder / "server_config.json").read_text())
 chip_input_names = json.loads((export_folder / "chip_input_names.json").read_text())
 config |= {f"{onnx_name}_input": chip_input_name for onnx_name, chip_input_name in chip_input_names.items()}
+chip_output_names = json.loads((export_folder / "chip_output_names.json").read_text())
+config |= {f"{onnx_name}_output": chip_output_name for onnx_name, chip_output_name in chip_output_names.items()}
 tensors = {name: np.ascontiguousarray(weight, np.float32)
            for name, weight in np.load(export_folder / "host_weights.npz").items()}
 tensors["encoder_hef"] = np.frombuffer(with_weights_read_in_place(compiled_encoder.read_bytes()), np.uint8)
