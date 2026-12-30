@@ -86,6 +86,7 @@
   .meaning { display: block; font-weight: 400; color: var(--quiet); }
   .card:not(.active) .key { visibility: hidden; }
   .share { color: var(--laya); font-weight: 600; font-variant-numeric: tabular-nums; }
+  .memory { flex: none; margin: 0; padding: .5rem 1.25rem; border-top: 1px solid var(--line); color: var(--laya); }
   .bar { position: absolute; left: 0; bottom: 0; height: 4px; background: var(--laya); }
   .help { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1.5rem;
           margin-top: auto; padding-top: 1rem; color: var(--quiet); }
@@ -173,8 +174,10 @@
   const differingQuestions = request =>
     answeredQuestions(request).filter(question => request.labels[question] !== layaChoice(request, question));
 
+  const layaAnswer = (request, question) => request.answers_with_memory[question] ?? request.answers[question];
+
   function choicesOf(request, questionId) {
-    const question = request.questions[questionId], answer = request.answers[questionId], criteria = question.criteria ?? {};
+    const question = request.questions[questionId], answer = layaAnswer(request, questionId), criteria = question.criteria ?? {};
     if (question.type === "noul")
       return [{label: "true", word: "Yes", meaning: criteria.true, share: answer.noul},
               {label: "false", word: "No", meaning: criteria.false, share: 1 - answer.noul}];
@@ -271,6 +274,11 @@
       return button;
     }));
     card.append(header, answers);
+    const pastAnswers = layaAnswer(request, question).memory;
+    if (revealed && pastAnswers) {
+      const words = Object.fromEntries(choicesOf(request, question).map(choice => [choice.label, choice.word]));
+      card.append(make("p", "memory", `Laya had your answers to similar events: ${pastAnswers.map(past => words[past.label]).join(", ")}`));
+    }
     return card;
   }
 

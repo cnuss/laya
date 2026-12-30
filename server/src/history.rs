@@ -1,6 +1,7 @@
 //! The last requests, with their answers and the labels that a person gives them.
 use crate::history_folder::HistoryFolder;
 use crate::laya::{OptionStates, json_text};
+use crate::memory::{ModelAnswers, PastAnswer, is_seen_the_same_way, word_similarity, words};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -17,8 +18,9 @@ struct AnsweredRequest {
     questions: Map<String, Value>,
     /// Where a person can read more. The model does not see it.
     link: Value,
-    /// By question.
+    /// By question, without memory.
     answers: Map<String, Value>,
+    answers_with_memory: Map<String, Value>,
     option_states: OptionStates,
     /// By question.
     labels: Map<String, Value>,
@@ -66,6 +68,7 @@ impl AnsweredRequest {
             "label": self.labels.get(question_id),
             "label_history": self.label_history.get(question_id).map_or(&[][..], Vec::as_slice),
             "answer": self.answers.get(question_id),
+            "answer_with_memory": self.answers_with_memory.get(question_id),
             "option_states": self.option_states.get(question_id),
         });
         format!("{line}\n")
@@ -87,6 +90,7 @@ impl AnsweredRequest {
             questions: Map::new(),
             link: web_link(&first["link"]),
             answers: Map::new(),
+            answers_with_memory: Map::new(),
             option_states: OptionStates::new(),
             labels: Map::new(),
             label_history: HashMap::new(),
@@ -105,6 +109,9 @@ impl AnsweredRequest {
                 request.labels.insert(question_id.clone(), line["label"].take());
             } else {
                 request.labels.remove(&question_id);
+            }
+            if line["answer_with_memory"].is_object() {
+                request.answers_with_memory.insert(question_id.clone(), line["answer_with_memory"].take());
             }
             request.answers.insert(question_id.clone(), line["answer"].take());
             request.questions.insert(question_id, line["question"].take());
@@ -141,10 +148,14 @@ impl History {
         self.requests.remove(oldest_without_label.unwrap_or(0));
     }
 
-    pub fn add(&mut self, request: &Value, answers: &Value, option_states: OptionStates) {
+    /// A request with `"history": false` is not kept.
+    pub fn add(&mut self, request: &Value, model_answers: ModelAnswers) {
+        let ModelAnswers { without_memory: answers, option_states, with_memory } = model_answers;
         let (state, questions) = (&request["state"], &request["questions"]);
         let (Some(questions), Some(answers)) = (questions.as_object(), answers.as_object()) else { return };
-        if self.max_requests == 0 || json_text(state).len() + json_text(&request["questions"]).len() > MAX_KEPT_REQUEST_BYTES {
+        if self.max_requests == 0
+            || request["history"] == false
+            || json_text(state).len() + json_text(&request["questions"]).len() > MAX_KEPT_REQUEST_BYTES {
             return;
         }
         let same_request = self.requests.iter().position(|kept| kept.state == *state && kept.questions == *questions);
@@ -154,6 +165,7 @@ impl History {
                 return;
             }
             (kept.model, kept.answers, kept.option_states) = (self.model.clone(), answers.clone(), option_states);
+            kept.answers_with_memory = with_memory;
             index
         } else {
             if self.requests.len() == self.max_requests {
@@ -167,6 +179,7 @@ impl History {
                 questions: questions.clone(),
                 link: web_link(&request["link"]),
                 answers: answers.clone(),
+                answers_with_memory: with_memory,
                 option_states,
                 labels: Map::new(),
                 label_history: HashMap::new(),
@@ -180,6 +193,39 @@ impl History {
         {
             eprintln!("a request is only in memory: {error}");
         }
+    }
+
+    /// By question, the labels of the most similar requests with the same question, the most similar first.
+    pub fn similar_past_answers(
+        &self,
+        request: &Value,
+        answers: &Value,
+        max_past_answers: usize,
+        min_similarity: f64,
+    ) -> Vec<(String, Vec<PastAnswer>)> {
+        let (Some(questions), Some(answers)) = (request["questions"].as_object(), answers.as_object()) else { return Vec::new() };
+        let request_words = words(&request["state"]);
+        let mut similar: Vec<(f64, &AnsweredRequest)> = self
+            .requests
+            .iter()
+            .filter(|kept| !kept.labels.is_empty())
+            .map(|kept| (word_similarity(&request_words, &words(&kept.state)), kept))
+            .filter(|(similarity, kept)| *similarity >= min_similarity && is_seen_the_same_way(answers, &kept.answers))
+            .collect();
+        similar.sort_by(|(similarity, _), (other_similarity, _)| other_similarity.total_cmp(similarity));
+        let past_answer = |question_id: &str, question: &Value, similarity: f64, kept: &AnsweredRequest| {
+            let label = kept.labels.get(question_id).filter(|_| kept.questions.get(question_id) == Some(question))?;
+            Some(PastAnswer { request_id: kept.id, similarity, state: kept.state.clone(), label: label.as_str()?.into() })
+        };
+        let past_answers = |question_id: &str, question: &Value| -> Vec<PastAnswer> {
+            let found = similar.iter().filter_map(|(similarity, kept)| past_answer(question_id, question, *similarity, kept));
+            found.take(max_past_answers).collect()
+        };
+        questions
+            .iter()
+            .map(|(question_id, question)| (question_id.clone(), past_answers(question_id, question)))
+            .filter(|(_, past_answers)| !past_answers.is_empty())
+            .collect()
     }
 
     /// The ids of all kept requests, and the contents of those after `last_seen_id`.
@@ -197,6 +243,7 @@ impl History {
                 "questions": kept.questions,
                 "link": kept.link,
                 "answers": kept.answers,
+                "answers_with_memory": kept.answers_with_memory,
                 "labels": kept.labels,
             })).collect::<Vec<_>>(),
         })
@@ -249,7 +296,8 @@ mod tests {
 
     fn add(history: &mut History, event: &str) {
         let option_states = OptionStates::from([("kind".into(), vec![vec![0.5], vec![0.25]])]);
-        history.add(&request(event), &json!({"kind": {"choice": "news"}}), option_states);
+        let without_memory = json!({"kind": {"choice": "news", "probabilities": {"problem": 0.1, "news": 0.9}}});
+        history.add(&request(event), ModelAnswers { without_memory, option_states, with_memory: Map::new() });
     }
 
     #[test]
@@ -327,6 +375,35 @@ mod tests {
         for link in [json!("javascript:alert(1)"), json!(1), Value::Null] {
             assert_eq!(web_link(&link), Value::Null);
         }
+    }
+
+    #[test]
+    fn past_answers_are_labelled_and_similar_and_seen_the_same_way() {
+        let mut history = History::new(9, "laya", "cpu", None).unwrap();
+        ["the bot skipped a review", "the bot skipped this review", "lunch"].map(|event| add(&mut history, event));
+        let past = |history: &History, problem: f64, max_past_answers| -> Vec<(String, Vec<u64>)> {
+            let answers = json!({"kind": {"probabilities": {"problem": problem, "news": 1.0 - problem}}});
+            let found = history.similar_past_answers(&request("the bot skipped one review"), &answers, max_past_answers, 0.5);
+            found.into_iter().map(|(id, past)| (id, past.iter().map(|past| past.request_id).collect())).collect()
+        };
+        assert!(past(&history, 0.1, 9).is_empty());
+        for id in 1..=3 {
+            history.set_label(&json!({"id": id, "question": "kind", "label": "news"})).unwrap();
+        }
+        assert_eq!(past(&history, 0.1, 9), [("kind".to_string(), vec![1, 2])]);
+        assert_eq!(past(&history, 0.1, 1), [("kind".to_string(), vec![1])]);
+        assert!(past(&history, 0.9, 9).is_empty());
+    }
+
+    #[test]
+    fn unwanted_requests_are_not_kept() {
+        let mut history = History::new(9, "laya", "cpu", None).unwrap();
+        let mut unwanted = request("a test");
+        unwanted["history"] = json!(false);
+        let model_answers =
+            ModelAnswers { without_memory: json!({}), option_states: OptionStates::new(), with_memory: Map::new() };
+        history.add(&unwanted, model_answers);
+        assert_eq!(history.requests_after(0)["ids"], json!([]));
     }
 
     #[test]

@@ -1,12 +1,14 @@
 //! Serves one Laya model:
 //!
 //!     laya --model PATH [--host 127.0.0.1] [--port 8080] [--tokens N] [--max-history N]
-//!          [--history-folder FOLDER]
+//!          [--history-folder FOLDER] [--memory N] [--memory-similarity 0.5]
 //!
 //! PATH is a model file compiled for the Hailo-10H, or a folder with the original weights.
 //! --tokens limits the prompt of the original weights.
 //! --max-history is how many answered requests are kept, for a person to label at `/`; 0 is off.
 //! --history-folder is where their copy on disk is; the default is `laya` in the user's cache folder.
+//! --memory is how many of a person's answers to similar requests the model gets with a new one; 0, the default, is off.
+//! --memory-similarity is how much of their words they have in common, from 0 to 1.
 //!
 //! GET /health, POST /v1/systemone
 #[cfg(target_os = "linux")]
@@ -16,11 +18,13 @@ mod compiled_laya;
 mod history;
 mod history_folder;
 mod laya;
+mod memory;
 mod original_laya;
 
 use history::History;
 use history_folder::HistoryFolder;
 use laya::{AnswerError, Laya, ModelParts};
+use memory::MemorySettings;
 use serde_json::{Value, json};
 use std::io::Read;
 use std::path::Path;
@@ -29,6 +33,7 @@ use tiny_http::{Header, Method, Request, Response, Server};
 
 const MAX_REQUEST_BYTES: u64 = 1 << 20;
 const DEFAULT_MAX_HISTORY: usize = 500;
+const DEFAULT_MEMORY_SIMILARITY: f64 = 0.5;
 const LABEL_APP: &str = include_str!("label_app.html");
 
 struct Arguments {
@@ -38,11 +43,13 @@ struct Arguments {
     tokens: Option<usize>,
     max_history: usize,
     history_folder: Option<String>,
+    memory: MemorySettings,
 }
 
 fn parse_arguments() -> Result<Arguments, String> {
     let (mut model, mut host, mut port) = (None, "127.0.0.1".to_string(), "8080".to_string());
     let (mut tokens, mut max_history, mut history_folder) = (None, DEFAULT_MAX_HISTORY, None);
+    let mut memory = MemorySettings { max_past_answers: 0, min_similarity: DEFAULT_MEMORY_SIMILARITY };
     let number = |flag: &str, value: String| value.parse().map_err(|_| format!("{flag} {value} is not a number"));
     let mut arguments = std::env::args().skip(1);
     while let Some(flag) = arguments.next() {
@@ -53,11 +60,20 @@ fn parse_arguments() -> Result<Arguments, String> {
             "--port" => port = value,
             "--history-folder" => history_folder = Some(value),
             "--max-history" => max_history = number(&flag, value)?,
+            "--memory" => memory.max_past_answers = number(&flag, value)?,
+            "--memory-similarity" => {
+                let similarity = value.parse().ok().filter(|similarity| (0.0..=1.0).contains(similarity));
+                memory.min_similarity = similarity.ok_or(format!("{flag} {value} is not a number from 0 to 1"))?;
+            }
             "--tokens" => tokens = Some(number(&flag, value)?),
             _ => return Err(format!("unknown option {flag}")),
         }
     }
-    Ok(Arguments { model: model.ok_or("--model is required")?, host, port, tokens, max_history, history_folder })
+    if memory.max_past_answers > 0 && max_history == 0 {
+        return Err("--memory needs the history, which --max-history 0 turns off".into());
+    }
+    let model = model.ok_or("--model is required")?;
+    Ok(Arguments { model, host, port, tokens, max_history, history_folder, memory })
 }
 
 struct ErrorResponse {
@@ -103,16 +119,21 @@ fn is_from_this_machine(request: &Request) -> bool {
         && ["localhost", "127.0.0.1", "[::1]"].contains(&host_name)
 }
 
-fn answer(request: &mut Request, laya: &mut Laya, history: &mut History) -> Result<Value, ErrorResponse> {
+fn answer(
+    request: &mut Request,
+    laya: &mut Laya,
+    history: &mut History,
+    memory: &MemorySettings,
+) -> Result<Value, ErrorResponse> {
     let parsed = read_json_body(request)?;
-    let (body, option_states) = laya.answer(&parsed).map_err(|error| match error {
+    let (body, model_answers) = memory::answer(laya, history, memory, &parsed).map_err(|error| match error {
         AnswerError::InvalidRequest(detail) => error_response(422, detail),
         AnswerError::Inference(detail) => {
             eprintln!("inference failed: {detail}");
             error_response(500, "inference failed")
         }
     })?;
-    history.add(&parsed, &body["answers"], option_states);
+    history.add(&parsed, model_answers);
     Ok(body)
 }
 
@@ -130,14 +151,16 @@ fn response_to(
     request: &mut Request,
     laya: &mut Laya,
     history: &mut History,
+    memory: &MemorySettings,
 ) -> Result<SuccessResponse, ErrorResponse> {
     let url = request.url().to_string();
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
     match (request.method().clone(), path) {
         (Method::Get, "/health") => {
-            Ok(json!({"status": "ok", "model": laya.model_name(), "device": laya.device_name()}).into())
+            let memory = memory.max_past_answers;
+            Ok(json!({"status": "ok", "model": laya.model_name(), "device": laya.device_name(), "memory": memory}).into())
         }
-        (Method::Post, "/v1/systemone") => answer(request, laya, history).map(Into::into),
+        (Method::Post, "/v1/systemone") => answer(request, laya, history, memory).map(Into::into),
         (_, "/" | "/history" | "/history.jsonl" | "/labels") if !is_from_this_machine(request) => {
             Err(error_response(403, "the history can only be opened at localhost, on the machine of the server"))
         }
@@ -197,7 +220,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     eprintln!("serving {} from {} on http://{}", laya.model_name(), laya.device_name(), server.server_addr());
     for mut request in server.incoming_requests() {
         let start = Instant::now();
-        let (status, SuccessResponse { content_type, body }) = match response_to(&mut request, &mut laya, &mut history) {
+        let (status, SuccessResponse { content_type, body }) = match response_to(&mut request, &mut laya, &mut history, &arguments.memory) {
             Ok(success) => (200, success),
             Err(ErrorResponse { status, detail }) => (status, json!({"detail": detail}).into()),
         };

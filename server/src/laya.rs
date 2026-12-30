@@ -328,6 +328,25 @@ impl<'file> Laya<'file> {
         Ok(shares.iter().map(|share| share / total).collect())
     }
 
+    fn question_prompt(&self, state: &str, id: &str, question: &Value) -> Result<Prompt, AnswerError> {
+        let invalid = |message: String| AnswerError::InvalidRequest(message);
+        let (question_type, criteria) = (question["type"].as_str().unwrap_or_default(), &question["criteria"]);
+        let option_texts = match question_type {
+            "choice" => criteria.as_object().map(choice_option_texts).filter(|texts| !texts.is_empty()),
+            "noul" if !question["labels"].is_null() => {
+                return Err(invalid(format!("question '{id}': this server does not support 'labels'")));
+            }
+            "noul" => (criteria.is_null() || criteria.is_object()).then(|| noul_option_texts(criteria)),
+            _ => return Err(invalid(format!("question '{id}': this server answers only types 'choice' and 'noul'"))),
+        };
+        let option_texts = option_texts.ok_or(invalid(format!("question '{id}' needs a 'criteria' object")))?;
+        self.prompt(state, question_type, &json_text(&question["instructions"]), &option_texts)
+    }
+
+    pub fn reads_all_of(&self, state: &Value, id: &str, question: &Value) -> bool {
+        self.question_prompt(&json_text(state), id, question).is_ok_and(|prompt| prompt.dropped_state_tokens == 0)
+    }
+
     /// The body of a `POST /v1/systemone` response, and what its answers are based on.
     pub fn answer(&mut self, request: &Value) -> Result<(Value, OptionStates), AnswerError> {
         let invalid = |message: String| AnswerError::InvalidRequest(message);
@@ -337,18 +356,8 @@ impl<'file> Laya<'file> {
         let mut states_by_question = OptionStates::new();
         let (mut answers, mut input_tokens, mut dropped_state_tokens) = (Map::new(), 0, 0);
         for (id, question) in questions {
-            let question_type = question["type"].as_str().unwrap_or_default();
-            let criteria = &question["criteria"];
-            let option_texts = match question_type {
-                "choice" => criteria.as_object().map(choice_option_texts).filter(|texts| !texts.is_empty()),
-                "noul" if !question["labels"].is_null() => {
-                    return Err(invalid(format!("question '{id}': this server does not support 'labels'")));
-                }
-                "noul" => (criteria.is_null() || criteria.is_object()).then(|| noul_option_texts(criteria)),
-                _ => return Err(invalid(format!("question '{id}': this server answers only types 'choice' and 'noul'"))),
-            };
-            let option_texts = option_texts.ok_or(invalid(format!("question '{id}' needs a 'criteria' object")))?;
-            let prompt = self.prompt(&state, question_type, &json_text(&question["instructions"]), &option_texts)?;
+            let (question_type, criteria) = (question["type"].as_str().unwrap_or_default(), &question["criteria"]);
+            let prompt = self.question_prompt(&state, id, question)?;
             input_tokens += prompt.token_ids.len();
             dropped_state_tokens = dropped_state_tokens.max(prompt.dropped_state_tokens);
             let option_states = self.option_states(&prompt, question_type).map_err(AnswerError::Inference)?;

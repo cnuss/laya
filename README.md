@@ -84,6 +84,26 @@ A download has a line of JSON for each question: its state, Laya's answer, your 
 There is no login, so the page only opens on the machine of the server. From another machine, use a
 tunnel: `ssh -L 8080:localhost:8080 HOST`.
 
+## Memory
+
+Laya itself remembers nothing. With `--memory 1`, the server looks for a similar request that you have
+answered and gives your answer to the model, next to the new state. It works from the next request on,
+without training. It is off by default.
+
+- `--memory N` is how many past answers a question gets, at most. The most similar go first.
+- `--memory-similarity 0.5` is how much of their words two states have to have in common, from 0 to 1.
+
+The model largely repeats the answers that it is given, so a wrong one does harm. A past request only
+counts if the model, without memory, also saw it in the same way as the new one. This keeps "the build
+failed" and "the build succeeded" apart. Past answers that do not fit into the model's input are left
+out. A question with past answers takes a second run of the model.
+
+An answer that had memory has a `memory` field with the `id`, `label` and `similarity` of each past
+answer. A request can have its own `"memory": N`, for example 0 to compare. The history has both
+answers, in `answer` and `answer_with_memory`; `option_states` are those without memory.
+
+A request with `"history": false` is answered but not kept, for tests.
+
 ## Convert for the Hailo-10H
 
 This makes the model file again, on any machine with Docker and
