@@ -91,3 +91,8 @@ Laya's own benchmark, with its published results, is in
   this again after a HailoRT upgrade.
 - `HAILO_OUT_OF_PHYSICAL_DEVICES`: another program has the chip. `hailo-ollama` takes it while
   a model is loaded. Killing it while it generated once left the chip claimed until a restart.
+
+## Licence
+
+[Apache-2.0](LICENSE), like Laya. The prompt and the scoring follow Laya's code. Hailo's compiler and
+HailoRT have their own licences.
