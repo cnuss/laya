@@ -102,6 +102,11 @@ counts if the model, without memory, also saw it in the same way as the new one.
 failed" and "the build succeeded" apart. Past answers that do not fit into the model's input are left
 out. A question with past answers takes a second run of the model.
 
+A request can have a `"partition"`, such as `"github"`, or several `"partitions"`, such as
+`["github", "work"]`. You choose the names; the server does not interpret them. The request then only
+gets past answers from requests that have at least one of these names. A request without any only gets
+those from others without. The history has them in `partitions`.
+
 An answer that had memory has a `memory` field with the `id`, `label` and `similarity` of each past
 answer. A request can have its own `"memory": N`, for example 0 to compare. The history has both
 answers, in `answer` and `answer_with_memory`; `option_states` are those without memory.

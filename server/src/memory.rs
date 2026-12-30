@@ -6,11 +6,13 @@
 use crate::history::History;
 use crate::laya::{AnswerError, Laya, OptionStates, json_text};
 use serde_json::{Map, Value, json};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 /// Of 1; how much the probabilities of two answers have in common.
 const MIN_SHARED_PROBABILITY: f64 = 0.8;
 const MAX_PAST_EVENT_CHARACTERS: usize = 160;
+const MAX_PARTITIONS: usize = 16;
+const MAX_PARTITION_BYTES: usize = 256;
 
 pub struct MemorySettings {
     /// How many past answers the model gets for a question, at most. 0 is off.
@@ -32,6 +34,24 @@ pub struct ModelAnswers {
     pub option_states: OptionStates,
     /// By question, only those that got past answers.
     pub with_memory: Map<String, Value>,
+}
+
+/// The names in `partitions`, a list, and in `partition`, a single one. The client chooses them.
+/// None if they are not short texts.
+pub fn partition_names(request: &Value) -> Option<BTreeSet<String>> {
+    let listed_names = match &request["partitions"] {
+        Value::Null => &[],
+        Value::Array(names) if names.len() <= MAX_PARTITIONS => names.as_slice(),
+        _ => return None,
+    };
+    let single_name = Some(&request["partition"]).filter(|name| !name.is_null());
+    let is_short = |name: &&str| (1..=MAX_PARTITION_BYTES).contains(&name.len());
+    listed_names.iter().chain(single_name).map(|name| name.as_str().filter(is_short).map(Into::into)).collect()
+}
+
+/// Requests without partitions only share with each other.
+pub fn have_common_partition(partitions: &BTreeSet<String>, other_partitions: &BTreeSet<String>) -> bool {
+    !partitions.is_disjoint(other_partitions) || partitions.is_empty() && other_partitions.is_empty()
 }
 
 pub fn words(state: &Value) -> HashSet<String> {
@@ -88,6 +108,12 @@ pub fn answer(
     settings: &MemorySettings,
     request: &Value,
 ) -> Result<(Value, ModelAnswers), AnswerError> {
+    if partition_names(request).is_none() {
+        let detail = format!(
+            "'partition' has to be a text of 1 to {MAX_PARTITION_BYTES} bytes, 'partitions' a list of up to {MAX_PARTITIONS}"
+        );
+        return Err(AnswerError::InvalidRequest(detail));
+    }
     let (mut response, option_states) = laya.answer(request)?;
     let mut answers = ModelAnswers { without_memory: response["answers"].clone(), option_states, with_memory: Map::new() };
     let max_past_answers = request["memory"].as_u64().map_or(settings.max_past_answers, |past_answers| past_answers as usize);
@@ -142,6 +168,31 @@ mod tests {
         assert!(is_seen_the_same_way(&answers(0.9), &answers(0.8)));
         assert!(!is_seen_the_same_way(&answers(0.9), &answers(0.1)));
         assert!(!is_seen_the_same_way(&answers(0.9), &Map::new()));
+    }
+
+    #[test]
+    fn partitions_are_short_texts_or_absent() {
+        let count = |request: Value| partition_names(&request).map(|names| names.len());
+        assert_eq!([json!({}), json!({"partitions": []})].map(count), [Some(0), Some(0)]);
+        assert_eq!(count(json!({"partition": "a"})), Some(1));
+        assert_eq!(count(json!({"partition": "a", "partitions": ["b", "a", "b"]})), Some(2));
+        for partitions in [json!("github"), json!([1]), json!([""]), json!(["x".repeat(257)]), json!(vec!["x"; 17])] {
+            assert_eq!(count(json!({"partitions": partitions})), None);
+        }
+        for partition in [json!(1), json!(""), json!(["github"])] {
+            assert_eq!(count(json!({"partition": partition})), None);
+        }
+    }
+
+    #[test]
+    fn one_common_partition_is_enough() {
+        let have_common = |request: Value, other_request: Value| {
+            have_common_partition(&partition_names(&request).unwrap(), &partition_names(&other_request).unwrap())
+        };
+        assert!(have_common(json!({"partitions": ["github", "work"]}), json!({"partition": "work"})));
+        assert!(have_common(json!({"partitions": []}), json!({})));
+        assert!(!have_common(json!({"partition": "github"}), json!({"partition": "email"})));
+        assert!(!have_common(json!({"partition": "github"}), json!({})));
     }
 
     #[test]

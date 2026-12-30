@@ -1,9 +1,11 @@
 //! The last requests, with their answers and the labels that a person gives them.
 use crate::history_folder::HistoryFolder;
 use crate::laya::{OptionStates, json_text};
-use crate::memory::{ModelAnswers, PastAnswer, is_seen_the_same_way, word_similarity, words};
+use crate::memory::{
+    ModelAnswers, PastAnswer, have_common_partition, is_seen_the_same_way, partition_names, word_similarity, words,
+};
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The model reads at most 512 tokens, so larger requests are of no use here.
@@ -14,6 +16,7 @@ struct AnsweredRequest {
     id: u64,
     model: Value,
     unix_seconds: u64,
+    partitions: BTreeSet<String>,
     state: Value,
     questions: Map<String, Value>,
     /// Where a person can read more. The model does not see it.
@@ -61,6 +64,7 @@ impl AnsweredRequest {
             "id": self.id,
             "model": self.model,
             "time": self.unix_seconds,
+            "partitions": self.partitions,
             "state": self.state,
             "question_id": question_id,
             "question": self.questions.get(question_id),
@@ -86,6 +90,7 @@ impl AnsweredRequest {
             id,
             model: last["model"].clone(),
             unix_seconds: first["time"].as_u64().unwrap_or(0),
+            partitions: partition_names(first).unwrap_or_default(),
             state: first["state"].clone(),
             questions: Map::new(),
             link: web_link(&first["link"]),
@@ -158,7 +163,10 @@ impl History {
             || json_text(state).len() + json_text(&request["questions"]).len() > MAX_KEPT_REQUEST_BYTES {
             return;
         }
-        let same_request = self.requests.iter().position(|kept| kept.state == *state && kept.questions == *questions);
+        let partitions = partition_names(request).unwrap_or_default();
+        let same_request = self.requests.iter().position(|kept| {
+            kept.state == *state && kept.questions == *questions && kept.partitions == partitions
+        });
         let index = if let Some(index) = same_request {
             let kept = &mut self.requests[index];
             if kept.model == self.model {
@@ -175,6 +183,7 @@ impl History {
                 id: self.next_id,
                 model: self.model.clone(),
                 unix_seconds: unix_seconds_now(),
+                partitions,
                 state: state.clone(),
                 questions: questions.clone(),
                 link: web_link(&request["link"]),
@@ -205,10 +214,11 @@ impl History {
     ) -> Vec<(String, Vec<PastAnswer>)> {
         let (Some(questions), Some(answers)) = (request["questions"].as_object(), answers.as_object()) else { return Vec::new() };
         let request_words = words(&request["state"]);
+        let partitions = partition_names(request).unwrap_or_default();
         let mut similar: Vec<(f64, &AnsweredRequest)> = self
             .requests
             .iter()
-            .filter(|kept| !kept.labels.is_empty())
+            .filter(|kept| !kept.labels.is_empty() && have_common_partition(&kept.partitions, &partitions))
             .map(|kept| (word_similarity(&request_words, &words(&kept.state)), kept))
             .filter(|(similarity, kept)| *similarity >= min_similarity && is_seen_the_same_way(answers, &kept.answers))
             .collect();
@@ -397,6 +407,40 @@ mod tests {
         assert_eq!(past(&history, 0.1, 9), [("kind".to_string(), vec![1, 2])]);
         assert_eq!(past(&history, 0.1, 1), [("kind".to_string(), vec![1])]);
         assert!(past(&history, 0.9, 9).is_empty());
+    }
+
+    #[test]
+    fn past_answers_stay_in_their_partition() {
+        let path = std::env::temp_dir().join(format!("laya-partitions-{}", std::process::id()));
+        let restarted = || History::new(9, "laya", "cpu", Some(HistoryFolder::open(path.clone()).unwrap())).unwrap();
+        let in_partitions = |partitions: Value| {
+            let mut request = request("the bot skipped a review");
+            request["partitions"] = partitions;
+            request
+        };
+        let answers = json!({"kind": {"choice": "news", "probabilities": {"problem": 0.1, "news": 0.9}}});
+        let mut history = restarted();
+        for partitions in [Value::Null, json!(["github", "work"]), json!(["messages"])] {
+            let model_answers = ModelAnswers {
+                without_memory: answers.clone(),
+                option_states: OptionStates::new(),
+                with_memory: Map::new(),
+            };
+            history.add(&in_partitions(partitions), model_answers);
+        }
+        for id in 1..=2 {
+            history.set_label(&json!({"id": id, "question": "kind", "label": "news"})).unwrap();
+        }
+        drop(history);
+        let history = restarted();
+        let past_ids = |partitions: Value| -> Vec<u64> {
+            let found = history.similar_past_answers(&in_partitions(partitions), &answers, 9, 0.5);
+            found.iter().flat_map(|(_, past)| past.iter().map(|past| past.request_id)).collect()
+        };
+        let found = [Value::Null, json!(["work", "email"]), json!(["messages"])].map(past_ids);
+        assert_eq!(found, [vec![1], vec![2], vec![]]);
+        drop(history);
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
