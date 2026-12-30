@@ -1,0 +1,6 @@
+# macOS has no containers: a node agent takes the executable out of this image and runs it.
+# The build context is the unpacked laya-macos-arm64.tar.gz.
+FROM scratch
+COPY laya /usr/local/bin/laya
+COPY licenses /licenses
+ENTRYPOINT ["/usr/local/bin/laya"]

@@ -24,11 +24,13 @@ env:
   IMAGE_TAG: 0.${{ github.run_number }}.${{ github.run_attempt }}-${{ github.run_id }}
 
 jobs:
-  image:
+  linux:
     runs-on: ubuntu-24.04-arm
     permissions:
       contents: read
       packages: write
+    outputs:
+      image_digest: ${{ steps.build.outputs.digest }}
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
@@ -44,17 +46,11 @@ jobs:
           context: .
           file: server/Dockerfile
           platforms: linux/arm64
-          push: ${{ github.event_name == 'push' }}
-          tags: ${{ env.IMAGE }}:${{ env.IMAGE_TAG }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=${{ github.event_name == 'push' }}
           labels: org.opencontainers.image.version=${{ env.VERSION }}
           provenance: false
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      - name: Name the published image
-        if: github.event_name == 'push'
-        run: echo "\`$IMAGE:$IMAGE_TAG@$IMAGE_DIGEST\`" >> "$GITHUB_STEP_SUMMARY"
-        env:
-          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
 
   macos:
     runs-on: macos-26
@@ -73,6 +69,10 @@ jobs:
           server/collect_licences.sh laya/licenses
           cp benchmarks/laya-0.7.1/LICENSE laya/licenses/laya-0.7.1
           tar -czf "$ARCHIVE" laya
+      - uses: actions/upload-artifact@v7
+        with:
+          name: laya-macos-arm64
+          path: ${{ env.ARCHIVE }}
       - name: Publish the archive
         if: github.event_name == 'push'
         run: |
@@ -82,3 +82,44 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           IS_PRERELEASE: ${{ github.ref != 'refs/heads/main' }}
+
+  image:
+    if: github.event_name == 'push'
+    needs: [linux, macos]
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: laya-macos-arm64
+      - run: tar -xzf laya-macos-arm64.tar.gz
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v7
+        id: macos
+        with:
+          context: laya
+          file: server/Dockerfile.macos
+          platforms: darwin/arm64
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          labels: org.opencontainers.image.version=${{ env.VERSION }}
+          provenance: false
+      - name: Publish both platforms as one image
+        run: |
+          docker buildx imagetools create -t "$IMAGE:$IMAGE_TAG" "$IMAGE@$LINUX_DIGEST" "$IMAGE@$MACOS_DIGEST"
+          index_digest=$(docker buildx imagetools inspect "$IMAGE:$IMAGE_TAG" --format '{{.Manifest.Digest}}')
+          {
+            echo "\`$IMAGE:$IMAGE_TAG@$index_digest\`"
+            echo "- linux/arm64 \`$LINUX_DIGEST\`"
+            echo "- darwin/arm64 \`$MACOS_DIGEST\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+        env:
+          LINUX_DIGEST: ${{ needs.linux.outputs.image_digest }}
+          MACOS_DIGEST: ${{ steps.macos.outputs.digest }}

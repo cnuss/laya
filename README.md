@@ -28,6 +28,9 @@ docker rm $container
 ./laya --model laya-hailo10h.safetensors --port 8080
 ```
 
+The image also has a `darwin/arm64` platform, with the executable of the archive, for tools that take
+Mac programs from a registry. Docker cannot run it.
+
 Neither the archive nor the image holds a model. To build them here:
 
 ```sh
