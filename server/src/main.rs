@@ -171,7 +171,7 @@ fn response_to(
         }
         (Method::Get, "/history.jsonl") => Ok(SuccessResponse {
             content_type: "application/jsonl",
-            body: history.training_lines(query == "labelled=true"),
+            body: history.training_lines(query == "labeled=true"),
         }),
         (Method::Post, "/labels") => set_label(request, history).map(Into::into),
         _ => Err(error_response(404, "not found")),

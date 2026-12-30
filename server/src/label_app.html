@@ -38,8 +38,8 @@
   .beat::before, .beat::after { content: ""; display: block; transition: height .18s ease-out; }
   .beat::before { height: 0; background: var(--you); }
   .beat::after { height: 14%; background: var(--line); }
-  .beat.labelled::before { height: 52%; }
-  .beat.labelled::after { height: 0; }
+  .beat.labeled::before { height: 52%; }
+  .beat.labeled::after { height: 0; }
   .beat.begun::before { height: 14%; }
   .beat.differs::before { height: 26%; }
   .beat.differs::after { height: 26%; background: var(--laya); }
@@ -128,8 +128,8 @@
   <h1 class="name">Laya</h1>
   <span class="served" id="served"></span>
   <nav class="downloads" aria-label="Downloads">
-    <a id="download-labelled" download="laya-my-answers.jsonl" href="/history.jsonl?labelled=true">Download my answers</a>
-    <a id="download-all" download="laya-history.jsonl" href="/history.jsonl">Download everything</a>
+    <a id="download-labeled" download="laya-labeled.jsonl" href="/history.jsonl?labeled=true">Download labeled</a>
+    <a id="download-all" download="laya-history.jsonl" href="/history.jsonl">Download history</a>
   </nav>
 </header>
 <main>
@@ -222,7 +222,7 @@
 
   function beatClass(request) {
     const isDone = !openQuestion(request);
-    return ["beat", isDone ? "labelled" : answeredQuestions(request).length && "begun",
+    return ["beat", isDone ? "labeled" : answeredQuestions(request).length && "begun",
             isDone && differingQuestions(request).length && "differs", request.id === currentId && "current"].filter(Boolean).join(" ");
   }
 
@@ -244,7 +244,7 @@
       make("span", "kept", server.folder ? `Saved in ${server.folder}`
         : `The last ${server.max_history} are kept in memory. Download before the server stops.`));
     element("tally").hidden = !items.length;
-    element("download-labelled").setAttribute("aria-disabled", !answers);
+    element("download-labeled").setAttribute("aria-disabled", !answers);
     element("download-all").setAttribute("aria-disabled", !items.length);
   }
 

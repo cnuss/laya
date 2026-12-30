@@ -64,16 +64,20 @@ probabilities change by 0.14 at most.
 have not answered go first.
 
 They are also on disk, in `~/Library/Caches/laya` on a Mac and `~/.cache/laya` on Linux, or in
-`--history-folder`. The server continues with them after a restart. It only adds lines to these files
-and never deletes one:
+`--history-folder`. The server continues with them after a restart. Each day (UTC) has its own files.
+The server only adds lines to them and never deletes one:
 
-- `everything.jsonl` has every question of every request, and again after each answer you give.
-- `my-answers.jsonl` has the answers you give.
+- `history-2026-12-30.jsonl` has every question of every request, and again after each label you give.
+- `labeled-2026-12-30.jsonl` has the questions you label.
 
-If an `id` and `question_id` are there more than once, the last line is the valid one. A `label` of
-null means that you took the answer back. `label_history` has all answers that you gave to the
-question, oldest first, with their times, so you can see where you changed your mind. The files have
-everything that was sent to the server, as plain text.
+An answer goes into the files of the day you give it. `cat history-*.jsonl` puts all days in order.
+You can move old files away while the server is stopped, but keep those since the last new request:
+the next `id` follows from them.
+
+If an `id` and `question_id` are there more than once, the last line of the newest file is the valid
+one. A `label` of null means that you took the answer back. `label_history` has all answers that you
+gave to the question, oldest first, with their times, so you can see where you changed your mind. The
+files have everything that was sent to the server, as plain text.
 
 A request can have a `link`, a web address where you can read more. The page shows it; the model does not
 read it.

@@ -74,8 +74,8 @@ impl AnsweredRequest {
         format!("{line}\n")
     }
 
-    fn training_lines(&self, only_labelled: bool) -> String {
-        let question_ids = self.questions.keys().filter(|question_id| !only_labelled || self.labels.contains_key(*question_id));
+    fn training_lines(&self, only_labeled: bool) -> String {
+        let question_ids = self.questions.keys().filter(|question_id| !only_labeled || self.labels.contains_key(*question_id));
         question_ids.map(|question_id| self.training_line(question_id)).collect()
     }
 
@@ -142,7 +142,7 @@ impl History {
         })
     }
 
-    /// Labels are a person's work: labelled requests go last.
+    /// Labels are a person's work: labeled requests go last.
     fn drop_one(&mut self) {
         let oldest_without_label = self.requests.iter().position(|kept| kept.labels.is_empty());
         self.requests.remove(oldest_without_label.unwrap_or(0));
@@ -189,7 +189,7 @@ impl History {
         };
         let kept = &self.requests[index];
         if let Some(folder) = &self.folder
-            && let Err(error) = folder.append(&kept.training_lines(false), &kept.training_lines(true))
+            && let Err(error) = folder.append(unix_seconds_now(), &kept.training_lines(false), &kept.training_lines(true))
         {
             eprintln!("a request is only in memory: {error}");
         }
@@ -271,14 +271,14 @@ impl History {
             kept.label_history.entry(question_id.into()).or_default().push(given_label);
         }
         let line = kept.training_line(question_id);
-        let stored = self.folder.as_ref().map_or(Ok(()), |folder| folder.append(&line, &line));
+        let stored = self.folder.as_ref().map_or(Ok(()), |folder| folder.append(unix_seconds_now(), &line, &line));
         stored.map_err(|error| format!("the answer is only in memory: {error}"))
     }
 
     /// One line of JSON for each question. `option_states` is what the scorer read: a row for each option, in
     /// the order of the question's criteria; false, then true, for yes/no questions.
-    pub fn training_lines(&self, only_labelled: bool) -> String {
-        self.requests.iter().map(|kept| kept.training_lines(only_labelled)).collect()
+    pub fn training_lines(&self, only_labeled: bool) -> String {
+        self.requests.iter().map(|kept| kept.training_lines(only_labeled)).collect()
     }
 }
 
@@ -301,7 +301,7 @@ mod tests {
     }
 
     #[test]
-    fn labelled_requests_are_dropped_last() {
+    fn labeled_requests_are_dropped_last() {
         let mut history = History::new(2, "laya", "cpu", None).unwrap();
         ["first", "first", "second"].map(|event| add(&mut history, event));
         history.set_label(&json!({"id": 1, "question": "kind", "label": "problem"})).unwrap();
@@ -331,6 +331,10 @@ mod tests {
         let restarted = |max_requests, device_name| {
             History::new(max_requests, "laya", device_name, Some(HistoryFolder::open(path.clone()).unwrap())).unwrap()
         };
+        let dated_file = |prefix: &str| {
+            let mut paths = std::fs::read_dir(&path).unwrap().map(|entry| entry.unwrap().path());
+            paths.find(|path| path.file_name().unwrap().to_str().unwrap().starts_with(prefix)).unwrap()
+        };
         let mut history = restarted(3, "cpu");
         assert!(HistoryFolder::open(path.clone()).is_err());
         ["first", "second", "third"].map(|event| add(&mut history, event));
@@ -348,7 +352,7 @@ mod tests {
         drop(history);
 
         assert_eq!(restarted(2, "metal").requests_after(0)["ids"], json!([1, 4]));
-        OpenOptions::new().append(true).open(path.join("everything.jsonl")).unwrap().write_all(b"{\"id\": 5, \"mo").unwrap();
+        OpenOptions::new().append(true).open(dated_file("history-")).unwrap().write_all(b"{\"id\": 5, \"mo").unwrap();
         let mut history = restarted(9, "metal");
         assert_eq!(history.requests_after(0)["ids"], json!([1, 2, 3, 4]));
         for label in [json!("news"), json!("news"), Value::Null] {
@@ -360,7 +364,7 @@ mod tests {
         let history = restarted(9, "metal");
         assert_eq!((history.training_lines(false), history.training_lines(true)), (downloaded, String::new()));
         assert_eq!(history.requests_after(0)["ids"], json!([1, 2, 3, 4, 5]));
-        let answers = std::fs::read_to_string(path.join("my-answers.jsonl")).unwrap();
+        let answers = std::fs::read_to_string(dated_file("labeled-")).unwrap();
         let labels: Vec<Value> = answers.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()["label"].take()).collect();
         assert_eq!(labels, [json!("problem"), json!("problem"), json!("news"), json!("news"), Value::Null]);
         let last_line: Value = serde_json::from_str(answers.lines().last().unwrap()).unwrap();
@@ -378,7 +382,7 @@ mod tests {
     }
 
     #[test]
-    fn past_answers_are_labelled_and_similar_and_seen_the_same_way() {
+    fn past_answers_are_labeled_and_similar_and_seen_the_same_way() {
         let mut history = History::new(9, "laya", "cpu", None).unwrap();
         ["the bot skipped a review", "the bot skipped this review", "lunch"].map(|event| add(&mut history, event));
         let past = |history: &History, problem: f64, max_past_answers| -> Vec<(String, Vec<u64>)> {
