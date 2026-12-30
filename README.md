@@ -57,6 +57,33 @@ The compiled network adds Laya's embedding for `choice` questions to every quest
 original gives the same yes or no in 1,998 of 2,000 questions from its own benchmark, and
 probabilities change by 0.14 at most.
 
+## Label
+
+`http://localhost:8080` shows the last requests, for you to give the right answers. The server keeps
+500 of them, or as many as `--max-history` says, with 0 for none. When it is full, requests that you
+have not answered go first.
+
+They are also on disk, in `~/Library/Caches/laya` on a Mac and `~/.cache/laya` on Linux, or in
+`--history-folder`. The server continues with them after a restart. It only adds lines to these files
+and never deletes one:
+
+- `everything.jsonl` has every question of every request, and again after each answer you give.
+- `my-answers.jsonl` has the answers you give.
+
+If an `id` and `question_id` are there more than once, the last line is the valid one. A `label` of
+null means that you took the answer back. `label_history` has all answers that you gave to the
+question, oldest first, with their times, so you can see where you changed your mind. The files have
+everything that was sent to the server, as plain text.
+
+A request can have a `link`, a web address where you can read more. The page shows it; the model does not
+read it.
+
+A download has a line of JSON for each question: its state, Laya's answer, your `label`, and
+`option_states`, what the scorer read for each option. That is all it takes to train the scorer again.
+
+There is no login, so the page only opens on the machine of the server. From another machine, use a
+tunnel: `ssh -L 8080:localhost:8080 HOST`.
+
 ## Convert for the Hailo-10H
 
 This makes the model file again, on any machine with Docker and

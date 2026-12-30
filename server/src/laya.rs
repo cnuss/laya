@@ -3,12 +3,16 @@
 use serde::Serialize;
 use serde_json::ser::{Formatter, Serializer};
 use serde_json::{Map, Value, json};
+use std::collections::HashMap;
 use std::io::{self, Write};
 use tokenizers::{EncodeOptions, Tokenizer};
 
 const LAYER_NORM_EPSILON: f32 = 1e-5;
 const MAX_OPTION_TOKENS: usize = 48;
 const MIN_INSTRUCTION_BUDGET: usize = 16;
+
+/// What the scorer read for each question: the hidden state of each option.
+pub type OptionStates = HashMap<String, Vec<Vec<f32>>>;
 
 #[derive(Debug)]
 pub enum AnswerError {
@@ -133,7 +137,7 @@ impl Formatter for PythonSpacing {
     }
 }
 
-fn json_text(value: &Value) -> String {
+pub fn json_text(value: &Value) -> String {
     if let Value::String(text) = value {
         return text.clone();
     }
@@ -324,12 +328,13 @@ impl<'file> Laya<'file> {
         Ok(shares.iter().map(|share| share / total).collect())
     }
 
-    /// The body of a `POST /v1/systemone` response.
-    pub fn answer(&mut self, request: &Value) -> Result<Value, AnswerError> {
+    /// The body of a `POST /v1/systemone` response, and what its answers are based on.
+    pub fn answer(&mut self, request: &Value) -> Result<(Value, OptionStates), AnswerError> {
         let invalid = |message: String| AnswerError::InvalidRequest(message);
         let questions = request["questions"].as_object().filter(|questions| !questions.is_empty());
         let questions = questions.ok_or(invalid("the request needs a 'questions' object".into()))?;
         let state = json_text(request.get("state").ok_or(invalid("the request needs a 'state'".into()))?);
+        let mut states_by_question = OptionStates::new();
         let (mut answers, mut input_tokens, mut dropped_state_tokens) = (Map::new(), 0, 0);
         for (id, question) in questions {
             let question_type = question["type"].as_str().unwrap_or_default();
@@ -357,8 +362,9 @@ impl<'file> Laya<'file> {
                 answer["option_states"] = json!(option_states);
             }
             answers.insert(id.clone(), answer);
+            states_by_question.insert(id.clone(), option_states);
         }
-        Ok(json!({
+        let body = json!({
             "model": self.settings.model_name,
             "answers": answers,
             "usage": {
@@ -367,7 +373,8 @@ impl<'file> Laya<'file> {
                 "truncated": dropped_state_tokens > 0,
                 "state_tokens_dropped": dropped_state_tokens,
             },
-        }))
+        });
+        Ok((body, states_by_question))
     }
 }
 

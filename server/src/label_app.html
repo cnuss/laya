@@ -1,0 +1,381 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Laya</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    color-scheme: light dark;
+    --ground: light-dark(#e6ebf3, #131a2f);
+    --raised: light-dark(#f4f7fb, #1c2542);
+    --ink: light-dark(#17213d, #e7ebf7);
+    --quiet: light-dark(#55617e, #a0abc9);
+    --line: light-dark(#c3ccdd, #35406a);
+    --laya: light-dark(#4257c9, #93a5ff);
+    --you: light-dark(#eda300, #f7b92e);
+    --measure: 46rem;
+    --edge: clamp(1.25rem, 3vw, 3.5rem);
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { display: flex; flex-direction: column; margin: 0; min-height: 100dvh; background: var(--ground); color: var(--ink);
+         font: 400 1rem/1.5 "Avenir Next", Avenir, "Segoe UI Variable", "Noto Sans", sans-serif; }
+  .top { display: flex; flex-wrap: wrap; align-items: baseline; gap: .25rem 1.25rem; padding: 1rem var(--edge);
+         border-bottom: 1px solid var(--line); }
+  .name { font-size: 1.5rem; font-weight: 700; letter-spacing: -.02em; margin: 0; }
+  .served { color: var(--quiet); }
+  .downloads { display: flex; flex-wrap: wrap; gap: 1.25rem; margin-left: auto; }
+  a { color: inherit; text-decoration-color: var(--you); text-decoration-thickness: 2px; text-underline-offset: .3em; }
+  a[aria-disabled=true] { color: var(--quiet); text-decoration: none; pointer-events: none; }
+  :focus-visible { outline: 3px solid var(--laya); outline-offset: 3px; border-radius: 4px; }
+
+  footer { position: sticky; bottom: 0; background: var(--ground); border-top: 1px solid var(--line); }
+  .beats { display: flex; align-items: flex-end; height: 4rem; overflow-x: auto; scrollbar-width: none; cursor: pointer; }
+  .beat { flex: 1 0 3px; height: 100%; display: flex; flex-direction: column; justify-content: flex-end;
+          padding: 0 .5px; }
+  .beat::before, .beat::after { content: ""; display: block; transition: height .18s ease-out; }
+  .beat::before { height: 0; background: var(--you); }
+  .beat::after { height: 14%; background: var(--line); }
+  .beat.labelled::before { height: 52%; }
+  .beat.labelled::after { height: 0; }
+  .beat.begun::before { height: 14%; }
+  .beat.differs::before { height: 26%; }
+  .beat.differs::after { height: 26%; background: var(--laya); }
+  .beat.current { background: linear-gradient(var(--ink), var(--ink)) center top / 3px 34% no-repeat; }
+  .beat:hover::after { filter: brightness(.8); }
+  .tally { display: flex; flex-wrap: wrap; gap: .25rem 1.5rem; padding: .6rem var(--edge) 0; color: var(--quiet);
+           font-variant-numeric: tabular-nums; }
+  .kept { margin-left: auto; }
+  .tally b { font-weight: 600; color: var(--ink); }
+  .swatch { display: inline-block; width: .625rem; height: .625rem; margin-right: .4rem; background: var(--laya); }
+  .swatch.you { background: var(--you); }
+
+  main { flex: 1; display: flex; min-height: 0; }
+  #work { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  .event { flex: 1 1 0; display: flex; flex-direction: column; align-items: flex-start; min-height: 0;
+           padding: clamp(1.25rem, 4vh, 3rem) var(--edge) 1rem; }
+  #questions { flex: none; display: flex; gap: 1rem; padding: .5rem var(--edge) 1rem; }
+  .card { flex: 1 1 0; display: flex; flex-direction: column; min-width: 0; overflow: hidden; background: var(--raised);
+          border: 2px solid var(--line); border-radius: 12px; }
+  .card.active { border-color: var(--laya); }
+  .state { flex: 0 1 auto; min-height: 0; margin: 0; font-size: clamp(1.3rem, 2.3vw, 2.5rem);
+           line-height: 1.38; font-weight: 500; letter-spacing: -.01em; overflow-wrap: anywhere; white-space: pre-wrap;
+           text-wrap: pretty; }
+  .state dt { font-size: 1rem; font-weight: 400; letter-spacing: 0; color: var(--quiet); }
+  .state dd { margin: 0 0 1rem; }
+  .state dd:last-child { margin: 0; }
+  .state.long { font-size: clamp(1.125rem, 1.45vw, 1.5rem); line-height: 1.5; font-weight: 400; letter-spacing: 0; }
+  .state.many-lines { align-self: stretch; }
+  .state.many-lines dd { columns: 26rem; column-gap: 2.5rem; }
+  .source { color: var(--ink); }
+  .card header { flex: none; display: flex; justify-content: space-between; align-items: baseline; gap: 1rem;
+                 padding: .9rem 1.25rem; }
+  .question { font-size: 1.125rem; line-height: 1.35; font-weight: 600; margin: 0; }
+  .answers { flex: 1; display: flex; flex-direction: column; }
+  .answer { position: relative; flex: 1 0 auto; display: grid; grid-template-columns: 1.75rem 1fr auto;
+            align-items: baseline; align-content: center; padding: clamp(.55rem, 1.1vh, 1.5rem) 1.25rem clamp(.55rem, 1.1vh, 1.5rem) calc(1.25rem - 6px); border: 0 solid transparent; border-left-width: 6px; background: none;
+            color: inherit; font: inherit; text-align: left; cursor: pointer; }
+  .answer { border-top: 1px solid var(--line); }
+  .answer:hover { background: color-mix(in srgb, var(--you) 13%, transparent); }
+  .answer:focus-visible { outline-offset: -4px; }
+  .answer.yours { border-left-color: var(--you); background: color-mix(in srgb, var(--you) 20%, transparent); }
+  .key { color: var(--quiet); font-variant-numeric: tabular-nums; }
+  .word { font-weight: 600; }
+  .meaning { display: block; font-weight: 400; color: var(--quiet); }
+  .card:not(.active) .key { visibility: hidden; }
+  .share { color: var(--laya); font-weight: 600; font-variant-numeric: tabular-nums; }
+  .bar { position: absolute; left: 0; bottom: 0; height: 4px; background: var(--laya); }
+  .help { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1.5rem;
+          margin-top: auto; padding-top: 1rem; color: var(--quiet); }
+  .help label { display: inline-flex; align-items: center; gap: .5rem; color: var(--ink); cursor: pointer; }
+  .help input { width: 1.1rem; height: 1.1rem; margin: 0; accent-color: var(--laya); }
+  .plain { border: 0; background: none; padding: 0; color: var(--ink); font: inherit; cursor: pointer; text-decoration: underline;
+           text-decoration-color: var(--line); text-decoration-thickness: 2px; text-underline-offset: .3em; }
+  .problem { background: var(--ink); color: var(--ground); padding: .6rem var(--edge); margin: 0; }
+  .empty { flex: 1; align-self: center; max-width: var(--measure); padding: 2rem var(--edge); }
+  .empty h2 { font-size: 1.75rem; line-height: 1.25; letter-spacing: -.015em; margin: 0 0 .75rem; }
+  pre { overflow-x: auto; padding: 1rem 1.1rem; background: var(--raised); border-radius: 10px; font-size: .9rem; }
+  @media (min-width: 56rem) and (min-height: 44rem) {
+    body { height: 100dvh; }
+    .state { overflow-y: auto; }
+  }
+  @media (min-width: 56rem) and (max-height: 56rem) {
+    .top { padding-block: .6rem; }
+    .event { padding-block: 1rem .25rem; }
+    .state { font-size: clamp(1.2rem, 1.7vw, 1.75rem); }
+    .state.long { font-size: 1.0625rem; line-height: 1.4; }
+    #questions { padding-bottom: .75rem; }
+    .help { padding-top: .6rem; }
+    .card header { padding-block: .6rem; }
+    .answer { padding-block: .3rem; line-height: 1.35; }
+    .beats { height: 2.5rem; }
+  }
+  @media (max-width: 56rem) {
+    #questions { flex-direction: column; }
+    .event, .card { flex: none; }
+    .kept { margin-left: 0; }
+  }
+  @media (max-width: 40rem) { .downloads { margin-left: 0; width: 100%; } .beats { height: 2.75rem; } .kept { display: none; } }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+<p class="problem" id="problem" role="alert" hidden></p>
+<header class="top">
+  <h1 class="name">Laya</h1>
+  <span class="served" id="served"></span>
+  <nav class="downloads" aria-label="Downloads">
+    <a id="download-labelled" download="laya-my-answers.jsonl" href="/history.jsonl?labelled=true">Download my answers</a>
+    <a id="download-all" download="laya-history.jsonl" href="/history.jsonl">Download everything</a>
+  </nav>
+</header>
+<main>
+  <section id="work" hidden>
+    <div class="event">
+      <dl class="state" id="state"></dl>
+      <div class="help">
+        <a class="source" id="source" target="_blank" rel="noopener noreferrer" hidden></a>
+        <label><input type="checkbox" id="reveal">Show Laya's answers before I choose</label>
+        <span id="keys"></span>
+      </div>
+    </div>
+    <div id="questions"></div>
+  </section>
+  <section class="empty" id="empty" hidden>
+    <h2 id="empty-title"></h2>
+    <p id="empty-text"></p>
+    <pre id="empty-example">curl localhost:8080/v1/systemone -d '{
+  "state": {"event": "The build failed on main."},
+  "questions": {"kind": {
+    "type": "choice",
+    "instructions": "What kind of event is this?",
+    "criteria": {"problem": "something failed", "news": "no reaction needed"}}}}'</pre>
+  </section>
+</main>
+<footer>
+  <div class="tally" id="tally" role="status"></div>
+  <div class="beats" id="beats" aria-hidden="true"></div>
+</footer>
+<script>
+  const POLL_MILLISECONDS = 3000, LONG_STATE = 420, MANY_LINES = 5;
+  const element = id => document.getElementById(id);
+  const make = (tag, className, text) => Object.assign(document.createElement(tag), {className, textContent: text ?? ""});
+  const shown = value => typeof value === "string" ? value : JSON.stringify(value, null, 2);
+
+  let requests = new Map(), items = [], currentId = null, activeQuestion = null, server = null, saving = false, sourceWindow = null;
+
+  const current = () => requests.get(currentId);
+  const questionsOf = request => Object.keys(request.questions);
+  const openQuestion = request => questionsOf(request).find(question => !request.labels[question]);
+  const answeredQuestions = request => questionsOf(request).filter(question => request.labels[question]);
+  const differingQuestions = request =>
+    answeredQuestions(request).filter(question => request.labels[question] !== layaChoice(request, question));
+
+  function choicesOf(request, questionId) {
+    const question = request.questions[questionId], answer = request.answers[questionId], criteria = question.criteria ?? {};
+    if (question.type === "noul")
+      return [{label: "true", word: "Yes", meaning: criteria.true, share: answer.noul},
+              {label: "false", word: "No", meaning: criteria.false, share: 1 - answer.noul}];
+    return Object.entries(criteria).map(([label, meaning]) => ({label, word: label, meaning, share: answer.probabilities[label]}));
+  }
+  const layaChoice = (request, question) =>
+    choicesOf(request, question).reduce((best, choice) => choice.share > best.share ? choice : best).label;
+
+  function goTo(request) {
+    currentId = request?.id ?? null;
+    activeQuestion = request ? openQuestion(request) ?? questionsOf(request)[0] : null;
+  }
+
+  function report(message) {
+    element("problem").textContent = message ?? "";
+    element("problem").hidden = !message;
+  }
+
+  async function call(path, options) {
+    let response;
+    try { response = await fetch(path, options); }
+    catch { throw new Error("The server does not answer. Check that it is running."); }
+    const body = await response.json();
+    if (!response.ok) throw new Error(body.detail);
+    return body;
+  }
+
+  async function refresh() {
+    const lastSeenId = Math.max(0, ...requests.keys());
+    server = await call(`/history?after=${lastSeenId}`);
+    const kept = new Set(server.ids);
+    // A restarted server counts from 1 again.
+    if (lastSeenId && Math.max(0, ...server.ids) < lastSeenId) { requests = new Map(); return refresh(); }
+    const changed = server.requests.length > 0 || [...requests.keys()].some(id => !kept.has(id));
+    for (const id of requests.keys()) if (!kept.has(id)) requests.delete(id);
+    for (const request of server.requests) requests.set(request.id, request);
+    if (!changed && items.length) return;
+    items = [...requests.values()];
+    if (!current()) goTo(items.find(openQuestion) ?? items[0]);
+    draw();
+  }
+
+  function beatClass(request) {
+    const isDone = !openQuestion(request);
+    return ["beat", isDone ? "labelled" : answeredQuestions(request).length && "begun",
+            isDone && differingQuestions(request).length && "differs", request.id === currentId && "current"].filter(Boolean).join(" ");
+  }
+
+  function drawBeats() {
+    const beats = element("beats");
+    while (beats.children.length > items.length) beats.lastChild.remove();
+    while (beats.children.length < items.length) beats.append(document.createElement("i"));
+    items.forEach((item, index) => { beats.children[index].className = beatClass(item); });
+    beats.querySelector(".current")?.scrollIntoView({block: "nearest", inline: "nearest"});
+  }
+
+  function drawTally() {
+    const count = questions => items.reduce((sum, request) => sum + questions(request).length, 0);
+    const answers = count(answeredQuestions), done = items.filter(request => !openQuestion(request)).length;
+    const you = make("span"), laya = make("span");
+    you.append(make("i", "swatch you"), make("b", "", done), ` of ${items.length} answered by you`);
+    laya.append(make("i", "swatch"), "Laya differs on ", make("b", "", count(differingQuestions)), ` of ${answers} answers`);
+    element("tally").replaceChildren(you, ...(answers ? [laya] : []),
+      make("span", "kept", server.folder ? `Saved in ${server.folder}`
+        : `The last ${server.max_history} are kept in memory. Download before the server stops.`));
+    element("tally").hidden = !items.length;
+    element("download-labelled").setAttribute("aria-disabled", !answers);
+    element("download-all").setAttribute("aria-disabled", !items.length);
+  }
+
+  const instructionsOf = (request, question) => shown(request.questions[question].instructions ?? question);
+
+  function questionCard(request, question) {
+    const label = request.labels[question], revealed = Boolean(label) || element("reveal").checked;
+    const card = make("section", `card${question === activeQuestion ? " active" : ""}`), header = make("header");
+    header.append(make("h2", "question", instructionsOf(request, question)));
+    if (label) {
+      const clear = make("button", "plain", "Clear");
+      clear.onclick = () => save(request, question, null);
+      header.append(clear);
+    }
+    const answers = make("div", "answers");
+    answers.append(...choicesOf(request, question).map((choice, index) => {
+      const button = make("button", `answer${choice.label === label ? " yours" : ""}`), word = make("span", "word", choice.word);
+      button.setAttribute("aria-pressed", choice.label === label);
+      if (choice.meaning) word.append(make("span", "meaning", shown(choice.meaning)));
+      button.append(make("span", "key", index < 9 ? index + 1 : ""), word);
+      if (revealed) {
+        const bar = make("i", "bar");
+        bar.style.width = `${choice.share * 100}%`;
+        button.append(make("span", "share", `${Math.round(choice.share * 100)}%`), bar);
+      }
+      button.onclick = () => save(request, question, choice.label);
+      return button;
+    }));
+    card.append(header, answers);
+    return card;
+  }
+
+  function drawWork() {
+    const request = current(), state = element("state");
+    element("work").hidden = !request;
+    element("empty").hidden = Boolean(request);
+    if (!request) {
+      const isOff = server.max_history === 0;
+      element("empty-title").textContent = isOff ? "The history is off." : "Nothing to answer yet.";
+      element("empty-text").textContent = isOff ? "Start the server with --max-history 500 to keep requests here."
+        : "Every request that Laya answers shows up here. Send one to try:";
+      element("empty-example").hidden = isOff;
+      element("empty-example").textContent = element("empty-example").textContent.replace(/localhost:\d+/, location.host);
+      return;
+    }
+    const value = request.state, isObject = value !== null && typeof value === "object" && !Array.isArray(value);
+    const fields = isObject ? Object.entries(value) : [["", value]];
+    state.replaceChildren(...fields.flatMap(([name, field]) =>
+      [...(fields.length > 1 ? [make("dt", "", name)] : []), make("dd", "", shown(field))]));
+    const hasManyLines = state.textContent.split("\n").length > MANY_LINES;
+    state.classList.toggle("many-lines", hasManyLines);
+    state.classList.toggle("long", hasManyLines || state.textContent.length > LONG_STATE);
+    const link = request.link;
+    element("source").hidden = !link;
+    if (link) { element("source").href = link; element("source").textContent = `Open on ${new URL(link).host}`; }
+    element("questions").replaceChildren(...questionsOf(request).map(question => questionCard(request, question)));
+    element("keys").textContent =
+      `1–9 answer the outlined card, ↑ ↓ change card, ← → change event${link ? ", O opens the link" : ""}`;
+  }
+
+  function draw() {
+    element("served").textContent = `${server.model.name} on ${server.model.device}`;
+    drawBeats(); drawTally(); drawWork();
+  }
+
+  function moveEvent(step) {
+    const request = items[items.indexOf(current()) + step];
+    if (request) { goTo(request); draw(); }
+  }
+
+  function moveQuestion(step) {
+    const questions = questionsOf(current()), question = questions[questions.indexOf(activeQuestion) + step];
+    if (question) { activeQuestion = question; drawWork(); }
+  }
+
+  async function save(request, question, label) {
+    if (saving) return;
+    saving = true;
+    try {
+      await call("/labels", {method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({id: request.id, question, label})});
+      const wasDone = !openQuestion(request);
+      if (label === null) {
+        delete request.labels[question];
+        activeQuestion = question;
+      }
+      else {
+        request.labels[question] = label;
+        const index = items.indexOf(request), others = [...items.slice(index + 1), ...items.slice(0, index)];
+        if (openQuestion(request)) activeQuestion = openQuestion(request);
+        else if (wasDone) activeQuestion = question;
+        else goTo(others.find(openQuestion) ?? request);
+      }
+      report(null);
+      draw();
+    } catch (error) { report(`Not saved. ${error.message}`); }
+    finally { saving = false; }
+  }
+
+  element("beats").onclick = event => {
+    const index = [...element("beats").children].indexOf(event.target);
+    if (index >= 0) { goTo(items[index]); draw(); }
+  };
+  element("source").onclick = event => {
+    if (event.metaKey || event.ctrlKey || event.shiftKey) return;
+    const width = Math.min(1100, screen.availWidth), height = Math.min(850, screen.availHeight);
+    const left = screenX + (outerWidth - width) / 2, top = screenY + (outerHeight - height) / 2;
+    sourceWindow?.close();
+    sourceWindow = open("", "_blank", `popup,width=${width},height=${height},left=${left},top=${top}`);
+    if (!sourceWindow) return;
+    event.preventDefault();
+    sourceWindow.opener = null;
+    sourceWindow.location.replace(event.currentTarget.href);
+  };
+  element("reveal").onchange = () => { element("reveal").blur(); drawWork(); };
+  addEventListener("keydown", event => {
+    if (event.metaKey || event.ctrlKey || event.altKey || event.repeat && event.key.length === 1) return;
+    const request = current(), arrows = {ArrowLeft: [moveEvent, -1], ArrowRight: [moveEvent, 1],
+      ArrowUp: [moveQuestion, -1], ArrowDown: [moveQuestion, 1]};
+    if (!request) return;
+    if (arrows[event.key]) { event.preventDefault(); const [move, step] = arrows[event.key]; return move(step); }
+    if (event.key.toLowerCase() === "o" && !element("source").hidden) return element("source").click();
+    const choice = choicesOf(request, activeQuestion)[Number(event.key) - 1];
+    if (choice) save(request, activeQuestion, choice.label);
+  });
+
+  async function poll() {
+    if (!document.hidden) {
+      try { await refresh(); if (element("problem").textContent.startsWith("The server")) report(null); }
+      catch (error) { report(error.message); }
+    }
+    setTimeout(poll, POLL_MILLISECONDS);
+  }
+  poll();
+</script>
+</body>
+</html>

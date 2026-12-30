@@ -1,18 +1,25 @@
 //! Serves one Laya model:
 //!
-//!     laya --model PATH [--host 127.0.0.1] [--port 8080] [--tokens N]
+//!     laya --model PATH [--host 127.0.0.1] [--port 8080] [--tokens N] [--max-history N]
+//!          [--history-folder FOLDER]
 //!
 //! PATH is a model file compiled for the Hailo-10H, or a folder with the original weights.
 //! --tokens limits the prompt of the original weights.
+//! --max-history is how many answered requests are kept, for a person to label at `/`; 0 is off.
+//! --history-folder is where their copy on disk is; the default is `laya` in the user's cache folder.
 //!
 //! GET /health, POST /v1/systemone
 #[cfg(target_os = "linux")]
 mod chip_encoder;
 #[cfg(target_os = "linux")]
 mod compiled_laya;
+mod history;
+mod history_folder;
 mod laya;
 mod original_laya;
 
+use history::History;
+use history_folder::HistoryFolder;
 use laya::{AnswerError, Laya, ModelParts};
 use serde_json::{Value, json};
 use std::io::Read;
@@ -21,17 +28,22 @@ use std::time::Instant;
 use tiny_http::{Header, Method, Request, Response, Server};
 
 const MAX_REQUEST_BYTES: u64 = 1 << 20;
+const DEFAULT_MAX_HISTORY: usize = 500;
+const LABEL_APP: &str = include_str!("label_app.html");
 
 struct Arguments {
     model: String,
     host: String,
     port: String,
     tokens: Option<usize>,
+    max_history: usize,
+    history_folder: Option<String>,
 }
 
 fn parse_arguments() -> Result<Arguments, String> {
     let (mut model, mut host, mut port) = (None, "127.0.0.1".to_string(), "8080".to_string());
-    let mut tokens = None;
+    let (mut tokens, mut max_history, mut history_folder) = (None, DEFAULT_MAX_HISTORY, None);
+    let number = |flag: &str, value: String| value.parse().map_err(|_| format!("{flag} {value} is not a number"));
     let mut arguments = std::env::args().skip(1);
     while let Some(flag) = arguments.next() {
         let value = arguments.next().ok_or(format!("{flag} needs a value"))?;
@@ -39,39 +51,120 @@ fn parse_arguments() -> Result<Arguments, String> {
             "--model" => model = Some(value),
             "--host" => host = value,
             "--port" => port = value,
-            "--tokens" => tokens = Some(value.parse().map_err(|_| format!("--tokens {value} is not a number"))?),
+            "--history-folder" => history_folder = Some(value),
+            "--max-history" => max_history = number(&flag, value)?,
+            "--tokens" => tokens = Some(number(&flag, value)?),
             _ => return Err(format!("unknown option {flag}")),
         }
     }
-    Ok(Arguments { model: model.ok_or("--model is required")?, host, port, tokens })
+    Ok(Arguments { model: model.ok_or("--model is required")?, host, port, tokens, max_history, history_folder })
 }
 
-fn response_to(request: &mut Request, laya: &mut Laya) -> (u16, Value) {
-    match (request.method(), request.url()) {
-        (Method::Get, "/health") => (200, json!({"status": "ok", "model": laya.model_name(), "device": laya.device_name()})),
-        (Method::Post, "/v1/systemone") => {
-            let mut body = Vec::new();
-            if let Err(error) = request.as_reader().take(MAX_REQUEST_BYTES + 1).read_to_end(&mut body) {
-                return (400, json!({"detail": error.to_string()}));
-            }
-            if body.len() as u64 > MAX_REQUEST_BYTES {
-                return (413, json!({"detail": "the request is over 1 MiB"}));
-            }
-            let parsed = match serde_json::from_slice(&body) {
-                Ok(parsed) => parsed,
-                Err(error) => return (400, json!({"detail": error.to_string()})),
-            };
-            match laya.answer(&parsed) {
-                Ok(answer) => (200, answer),
-                Err(AnswerError::InvalidRequest(detail)) => (422, json!({"detail": detail})),
-                Err(AnswerError::Inference(detail)) => {
-                    eprintln!("inference failed: {detail}");
-                    (500, json!({"detail": "inference failed"}))
-                }
-            }
-        }
-        _ => (404, json!({"detail": "not found"})),
+struct ErrorResponse {
+    status: u16,
+    detail: String,
+}
+
+struct SuccessResponse {
+    content_type: &'static str,
+    body: String,
+}
+
+impl From<Value> for SuccessResponse {
+    fn from(body: Value) -> Self {
+        Self { content_type: "application/json", body: body.to_string() }
     }
+}
+
+fn error_response(status: u16, detail: impl ToString) -> ErrorResponse {
+    ErrorResponse { status, detail: detail.to_string() }
+}
+
+fn read_json_body(request: &mut Request) -> Result<Value, ErrorResponse> {
+    let mut body = Vec::new();
+    let read = request.as_reader().take(MAX_REQUEST_BYTES + 1).read_to_end(&mut body);
+    read.map_err(|error| error_response(400, error))?;
+    if body.len() as u64 > MAX_REQUEST_BYTES {
+        return Err(error_response(413, "the request is over 1 MiB"));
+    }
+    serde_json::from_slice(&body).map_err(|error| error_response(400, error))
+}
+
+fn header_value<'request>(request: &'request Request, name: &'static str) -> &'request str {
+    request.headers().iter().find(|header| header.field.equiv(name)).map_or("", |header| header.value.as_str())
+}
+
+/// The history has everything that was sent to the server, and there is no login: only programs on this machine
+/// may read it. The Host header keeps out websites that point their own name at this machine.
+fn is_from_this_machine(request: &Request) -> bool {
+    let host = header_value(request, "Host");
+    let host_name = host.rsplit_once(':').filter(|(_, port)| port.parse::<u16>().is_ok()).map_or(host, |(name, _)| name);
+    request.remote_addr().is_some_and(|address| address.ip().to_canonical().is_loopback())
+        && ["localhost", "127.0.0.1", "[::1]"].contains(&host_name)
+}
+
+fn answer(request: &mut Request, laya: &mut Laya, history: &mut History) -> Result<Value, ErrorResponse> {
+    let parsed = read_json_body(request)?;
+    let (body, option_states) = laya.answer(&parsed).map_err(|error| match error {
+        AnswerError::InvalidRequest(detail) => error_response(422, detail),
+        AnswerError::Inference(detail) => {
+            eprintln!("inference failed: {detail}");
+            error_response(500, "inference failed")
+        }
+    })?;
+    history.add(&parsed, &body["answers"], option_states);
+    Ok(body)
+}
+
+fn set_label(request: &mut Request, history: &mut History) -> Result<Value, ErrorResponse> {
+    // Browsers do not let other websites send this type.
+    if header_value(request, "Content-Type") != "application/json" {
+        return Err(error_response(415, "the label has to be application/json"));
+    }
+    let submitted = read_json_body(request)?;
+    history.set_label(&submitted).map_err(|detail| error_response(422, detail))?;
+    Ok(json!({"status": "ok"}))
+}
+
+fn response_to(
+    request: &mut Request,
+    laya: &mut Laya,
+    history: &mut History,
+) -> Result<SuccessResponse, ErrorResponse> {
+    let url = request.url().to_string();
+    let (path, query) = url.split_once('?').unwrap_or((&url, ""));
+    match (request.method().clone(), path) {
+        (Method::Get, "/health") => {
+            Ok(json!({"status": "ok", "model": laya.model_name(), "device": laya.device_name()}).into())
+        }
+        (Method::Post, "/v1/systemone") => answer(request, laya, history).map(Into::into),
+        (_, "/" | "/history" | "/history.jsonl" | "/labels") if !is_from_this_machine(request) => {
+            Err(error_response(403, "the history can only be opened at localhost, on the machine of the server"))
+        }
+        (Method::Get, "/") => Ok(SuccessResponse { content_type: "text/html; charset=utf-8", body: LABEL_APP.into() }),
+        (Method::Get, "/history") => {
+            let last_seen_id = query.strip_prefix("after=").and_then(|id| id.parse().ok()).unwrap_or(0);
+            Ok(history.requests_after(last_seen_id).into())
+        }
+        (Method::Get, "/history.jsonl") => Ok(SuccessResponse {
+            content_type: "application/jsonl",
+            body: history.training_lines(query == "labelled=true"),
+        }),
+        (Method::Post, "/labels") => set_label(request, history).map(Into::into),
+        _ => Err(error_response(404, "not found")),
+    }
+}
+
+/// The default folder is a convenience: without it, the server still works. A folder that was asked for has to open.
+fn open_history_folder(arguments: &Arguments) -> Result<Option<HistoryFolder>, String> {
+    if arguments.max_history == 0 {
+        return Ok(None);
+    }
+    if let Some(folder) = &arguments.history_folder {
+        return HistoryFolder::open(folder.into()).map(Some);
+    }
+    let opened = history_folder::default_path().ok_or("no home folder".to_string()).and_then(HistoryFolder::open);
+    Ok(opened.inspect_err(|error| eprintln!("the history is only in memory: {error}")).ok())
 }
 
 #[cfg(target_os = "linux")]
@@ -98,15 +191,20 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         load_compiled_model(&model_bytes)?
     };
     let mut laya = Laya::new(model_parts)?;
+    let history_folder = open_history_folder(&arguments)?;
+    let mut history = History::new(arguments.max_history, laya.model_name(), laya.device_name(), history_folder)?;
     let server = Server::http(format!("{}:{}", arguments.host, arguments.port))?;
     eprintln!("serving {} from {} on http://{}", laya.model_name(), laya.device_name(), server.server_addr());
     for mut request in server.incoming_requests() {
         let start = Instant::now();
-        let (status, body) = response_to(&mut request, &mut laya);
+        let (status, SuccessResponse { content_type, body }) = match response_to(&mut request, &mut laya, &mut history) {
+            Ok(success) => (200, success),
+            Err(ErrorResponse { status, detail }) => (status, json!({"detail": detail}).into()),
+        };
         let milliseconds = start.elapsed().as_secs_f64() * 1000.0;
-        let json_type = Header::from_bytes("Content-Type", "application/json").expect("a valid header");
+        let content_type = Header::from_bytes("Content-Type", content_type).expect("a valid header");
         let duration = Header::from_bytes("X-Inference-Time-Ms", format!("{milliseconds:.2}")).expect("a valid header");
-        let response = Response::from_data(body.to_string()).with_status_code(status).with_header(json_type).with_header(duration);
+        let response = Response::from_data(body).with_status_code(status).with_header(content_type).with_header(duration);
         if let Err(error) = request.respond(response) {
             eprintln!("the client left before its response: {error}");
         }
