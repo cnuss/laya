@@ -2,7 +2,7 @@ name: server
 
 on:
   push:
-    branches: [main]
+    branches: [main, "candidate/**"]
     paths: &server_paths
       - server/**
       - benchmarks/laya-0.7.1/LICENSE
