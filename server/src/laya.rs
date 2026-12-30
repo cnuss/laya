@@ -1,16 +1,11 @@
 //! Laya's choice and yes/no (`noul`) questions: their prompt, and its scorer on the encoder's hidden states.
 //! Both follow laya 0.7.1 (`common.py`), so that answers match the original's.
-use crate::chip_encoder::ChipEncoder;
-use safetensors::{Dtype, SafeTensors};
 use serde::Serialize;
 use serde_json::ser::{Formatter, Serializer};
 use serde_json::{Map, Value, json};
 use std::io::{self, Write};
-use std::ops::Range;
 use tokenizers::{EncodeOptions, Tokenizer};
 
-/// For model files whose config has no `dropped_key_bias`.
-const DEFAULT_DROPPED_KEY_BIAS: f64 = -100.0;
 const LAYER_NORM_EPSILON: f32 = 1e-5;
 const MAX_OPTION_TOKENS: usize = 48;
 const MIN_INSTRUCTION_BUDGET: usize = 16;
@@ -21,43 +16,51 @@ pub enum AnswerError {
     Inference(String),
 }
 
-struct Config {
-    model_name: String,
-    tokens: usize,
-    hidden: usize,
-    heads: usize,
-    local_window: usize,
-    dropped_key_bias: f32,
-    max_question_tokens: usize,
-    temperature: f32,
-    temperature_by_options: Map<String, Value>,
-    word_rows_input: String,
-    full_attention_bias_input: String,
-    local_attention_bias_input: String,
-    /// Empty for model files with one output.
-    hidden_states_output: String,
+pub struct ModelSettings {
+    pub model_name: String,
+    /// The longest prompt.
+    pub tokens: usize,
+    pub hidden: usize,
+    pub max_question_tokens: usize,
+    pub temperature_by_type: Map<String, Value>,
+    /// Keys as in `temperature_key`. These go before those by type.
+    pub temperature_by_options: Map<String, Value>,
+}
+
+/// The encoder and the decision head.
+pub trait DecisionModel {
+    fn device_name(&self) -> &'static str;
+
+    /// A row of hidden values for each token of the prompt. Rows of padding may follow.
+    fn hidden_states(&mut self, token_ids: &[u32], question_type: &str) -> Result<Vec<f32>, String>;
+}
+
+pub struct ModelParts<'file> {
+    pub settings: ModelSettings,
+    pub tokenizer: Tokenizer,
+    pub scorer: Scorer,
+    pub decision_model: Box<dyn DecisionModel + 'file>,
 }
 
 /// Row-major weights of a dense layer, [outputs, inputs].
-struct Dense {
-    weight: Vec<f32>,
-    bias: Vec<f32>,
+pub struct Dense {
+    pub weight: Vec<f32>,
+    pub bias: Vec<f32>,
 }
 
-struct Scorer {
-    norm: Dense,
-    projection: Dense,
-    logit: Dense,
+pub struct Scorer {
+    pub norm: Dense,
+    pub projection: Dense,
+    pub logit: Dense,
 }
 
 pub struct Laya<'file> {
-    config: Config,
-    encoder: ChipEncoder,
+    settings: ModelSettings,
+    decision_model: Box<dyn DecisionModel + 'file>,
     tokenizer: Tokenizer,
     cls_token: u32,
     sep_token: u32,
     mask_token: u32,
-    word_embeddings: &'file [u8],
     scorer: Scorer,
 }
 
@@ -67,41 +70,7 @@ struct Prompt {
     dropped_state_tokens: usize,
 }
 
-fn floats(bytes: &[u8]) -> Vec<f32> {
-    bytes.chunks_exact(4).map(|value| f32::from_le_bytes(value.try_into().unwrap())).collect()
-}
-
-fn read_config(metadata: &std::collections::HashMap<String, String>) -> Result<Config, String> {
-    let text = metadata.get("config").ok_or("the model file has no config")?;
-    let config: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
-    let string = |name: &str| config[name].as_str().map(String::from).ok_or(format!("config has no {name}"));
-    let number = |name: &str| config[name].as_u64().map(|n| n as usize).ok_or(format!("config has no {name}"));
-    Ok(Config {
-        model_name: string("model_name")?,
-        tokens: number("tokens")?,
-        hidden: number("hidden")?,
-        heads: number("heads")?,
-        local_window: number("local_window")?,
-        dropped_key_bias: config["dropped_key_bias"].as_f64().unwrap_or(DEFAULT_DROPPED_KEY_BIAS) as f32,
-        max_question_tokens: number("max_question_tokens")?,
-        temperature: config["temperature"].as_f64().ok_or("config has no temperature")? as f32,
-        temperature_by_options: config["temperature_by_options"].as_object().cloned().unwrap_or_default(),
-        word_rows_input: string("word_rows_input")?,
-        full_attention_bias_input: string("full_attention_bias_input")?,
-        local_attention_bias_input: string("local_attention_bias_input")?,
-        hidden_states_output: string("hidden_states_output").unwrap_or_default(),
-    })
-}
-
 impl Dense {
-    fn read(file: &SafeTensors, name: &str) -> Result<Self, String> {
-        let tensor = |part: &str| {
-            let view = file.tensor(&format!("{name}.{part}")).map_err(|error| format!("{name}.{part}: {error}"))?;
-            if view.dtype() != Dtype::F32 { Err(format!("{name}.{part} is not F32")) } else { Ok(floats(view.data())) }
-        };
-        Ok(Self { weight: tensor("weight")?, bias: tensor("bias")? })
-    }
-
     fn apply(&self, input: &[f32]) -> Vec<f32> {
         self.weight
             .chunks_exact(input.len())
@@ -256,33 +225,20 @@ fn noul_answer(probabilities: &[f32]) -> Value {
 }
 
 impl<'file> Laya<'file> {
-    pub fn load(model_file: &'file [u8]) -> Result<Self, String> {
-        let (_, header) = SafeTensors::read_metadata(model_file).map_err(|error| error.to_string())?;
-        let config = read_config(header.metadata().as_ref().ok_or("the model file has no metadata")?)?;
-        let file = SafeTensors::deserialize(model_file).map_err(|error| error.to_string())?;
-        let bytes = |name: &str| file.tensor(name).map(|view| view.data()).map_err(|error| format!("{name}: {error}"));
-        let tokenizer = tokenizers::from_bytes(bytes("tokenizer_json")?).map_err(|error| error.to_string())?;
+    pub fn new(parts: ModelParts<'file>) -> Result<Self, String> {
+        let ModelParts { settings, tokenizer, scorer, decision_model } = parts;
         let special_token = |token: &str| tokenizer.token_to_id(token).ok_or(format!("the tokenizer has no {token}"));
         let (cls_token, sep_token, mask_token) =
             (special_token("[CLS]")?, special_token("[SEP]")?, special_token("[MASK]")?);
-        Ok(Self {
-            encoder: ChipEncoder::open(bytes("encoder_hef")?)?,
-            word_embeddings: bytes("word_embeddings")?,
-            scorer: Scorer {
-                norm: Dense::read(&file, "scorer.0")?,
-                projection: Dense::read(&file, "scorer.1")?,
-                logit: Dense::read(&file, "scorer.3")?,
-            },
-            config,
-            tokenizer,
-            cls_token,
-            sep_token,
-            mask_token,
-        })
+        Ok(Self { settings, decision_model, tokenizer, cls_token, sep_token, mask_token, scorer })
     }
 
     pub fn model_name(&self) -> &str {
-        &self.config.model_name
+        &self.settings.model_name
+    }
+
+    pub fn device_name(&self) -> &'static str {
+        self.decision_model.device_name()
     }
 
     fn token_ids(&self, text: &str) -> Result<Vec<u32>, AnswerError> {
@@ -299,7 +255,7 @@ impl<'file> Laya<'file> {
         instructions: &str,
         option_texts: &[String],
     ) -> Result<Prompt, AnswerError> {
-        let budget = self.config.max_question_tokens;
+        let budget = self.settings.max_question_tokens;
         let mut options = Vec::new();
         for text in option_texts {
             let mut option = self.token_ids(&format!(" {text}"))?;
@@ -324,15 +280,15 @@ impl<'file> Laya<'file> {
             token_ids.extend(option);
         }
         token_ids.push(self.sep_token);
-        if token_ids.len() >= self.config.tokens {
+        if token_ids.len() >= self.settings.tokens {
             return Err(AnswerError::InvalidRequest(format!(
                 "the question and its options take {} tokens; the model reads {}",
                 token_ids.len(),
-                self.config.tokens
+                self.settings.tokens
             )));
         }
         let mut state_ids = self.token_ids(state)?;
-        let state_room = self.config.tokens - token_ids.len() - 1;
+        let state_room = self.settings.tokens - token_ids.len() - 1;
         let dropped_state_tokens = state_ids.len().saturating_sub(state_room);
         state_ids.truncate(state_room);
         token_ids.extend(state_ids);
@@ -340,65 +296,24 @@ impl<'file> Laya<'file> {
         Ok(Prompt { token_ids, option_positions, dropped_state_tokens })
     }
 
-    fn word_row_bytes(&self, token: u32) -> Range<usize> {
-        let row_size = self.config.hidden * 4;
-        token as usize * row_size..(token as usize + 1) * row_size
-    }
-
-    fn write_chip_inputs(&mut self, token_ids: &[u32]) -> Result<(), String> {
-        let Config { tokens, hidden, heads, local_window, dropped_key_bias, .. } = self.config;
-        let word_embeddings = self.word_embeddings;
-        // Positions past the prompt repeat its first token, as in calibration.
-        let rows: Vec<_> = (0..tokens)
-            .map(|position| self.word_row_bytes(*token_ids.get(position).unwrap_or(&token_ids[0])))
-            .collect();
-        let word_rows = self.encoder.input(&self.config.word_rows_input)?;
-        if word_rows.len() != tokens * hidden {
-            return Err(format!("the word rows input has {} values", word_rows.len()));
-        }
-        for (row, row_bytes) in word_rows.chunks_exact_mut(hidden).zip(rows) {
-            for (value, bytes) in row.iter_mut().zip(word_embeddings[row_bytes].chunks_exact(4)) {
-                *value = f32::from_le_bytes(bytes.try_into().unwrap());
-            }
-        }
-        for (input, window) in
-            [(&self.config.full_attention_bias_input, tokens), (&self.config.local_attention_bias_input, local_window)]
-        {
-            let bias = self.encoder.input(input)?;
-            if bias.len() != tokens * heads * tokens {
-                return Err(format!("the attention bias input {input} has {} values", bias.len()));
-            }
-            for (query, keys_of_heads) in bias.chunks_exact_mut(heads * tokens).enumerate() {
-                for keys in keys_of_heads.chunks_exact_mut(tokens) {
-                    for (key, value) in keys.iter_mut().enumerate() {
-                        let readable = key < token_ids.len() && key.abs_diff(query) <= window;
-                        *value = if readable { 0.0 } else { dropped_key_bias };
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// What the scorer reads: the hidden state at the marker of each option.
-    fn option_states(&mut self, prompt: &Prompt) -> Result<Vec<Vec<f32>>, String> {
-        self.write_chip_inputs(&prompt.token_ids)?;
-        let hidden_states = self.encoder.hidden_states(&self.config.hidden_states_output)?;
-        let hidden = self.config.hidden;
-        if hidden_states.len() != self.config.tokens * hidden {
-            return Err(format!("the encoder returned {} values", hidden_states.len()));
+    fn option_states(&mut self, prompt: &Prompt, question_type: &str) -> Result<Vec<Vec<f32>>, String> {
+        let hidden_states = self.decision_model.hidden_states(&prompt.token_ids, question_type)?;
+        let hidden = self.settings.hidden;
+        if hidden_states.len() < prompt.token_ids.len() * hidden {
+            return Err(format!("the model returned {} values", hidden_states.len()));
         }
         let state_at = |position: &usize| hidden_states[position * hidden..(position + 1) * hidden].to_vec();
         Ok(prompt.option_positions.iter().map(state_at).collect())
     }
 
     fn option_probabilities(&self, question_type: &str, option_states: &[Vec<f32>]) -> Result<Vec<f32>, String> {
-        let temperature = self
-            .config
-            .temperature_by_options
+        let ModelSettings { temperature_by_options, temperature_by_type, .. } = &self.settings;
+        let temperature = temperature_by_options
             .get(&temperature_key(question_type, option_states.len()))
+            .or(temperature_by_type.get(question_type))
             .and_then(Value::as_f64)
-            .map_or(self.config.temperature, |temperature| temperature as f32);
+            .ok_or(format!("the model has no temperature for {question_type}"))? as f32;
         let logits: Vec<f32> = option_states.iter().map(|state| self.scorer.logit(state) / temperature).collect();
         if logits.iter().any(|logit| !logit.is_finite()) {
             return Err("the scores are not numbers".into());
@@ -431,7 +346,7 @@ impl<'file> Laya<'file> {
             let prompt = self.prompt(&state, question_type, &json_text(&question["instructions"]), &option_texts)?;
             input_tokens += prompt.token_ids.len();
             dropped_state_tokens = dropped_state_tokens.max(prompt.dropped_state_tokens);
-            let option_states = self.option_states(&prompt).map_err(AnswerError::Inference)?;
+            let option_states = self.option_states(&prompt, question_type).map_err(AnswerError::Inference)?;
             let probabilities =
                 self.option_probabilities(question_type, &option_states).map_err(AnswerError::Inference)?;
             let mut answer = match criteria.as_object() {
@@ -444,7 +359,7 @@ impl<'file> Laya<'file> {
             answers.insert(id.clone(), answer);
         }
         Ok(json!({
-            "model": self.config.model_name,
+            "model": self.settings.model_name,
             "answers": answers,
             "usage": {
                 "input_tokens": input_tokens,

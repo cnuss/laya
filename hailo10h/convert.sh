@@ -35,8 +35,8 @@ run_stage export uv run export_laya.py "$output_folder"
 for compiler_stage in parse quantize finish_quantizing compile; do
   # shellcheck disable=SC2086
   run_stage $compiler_stage docker run --rm --platform linux/amd64 --network none $gpu_option -w /tmp \
-    -v "$output_folder:/work" -v "$PWD:/conversion:ro" \
-    $compiler_image python /conversion/compile_encoder.py /work $compiler_stage
+    -v "$output_folder:/work" -v "$PWD:/hailo10h:ro" \
+    $compiler_image python /hailo10h/compile_encoder.py /work $compiler_stage
 done
 run_stage package uv run package_model.py "$output_folder" "$output_folder/encoder.hef" \
   "$output_folder/laya-hailo10h.safetensors"

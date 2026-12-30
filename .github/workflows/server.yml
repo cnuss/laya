@@ -18,7 +18,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  IMAGE: ghcr.io/cnuss/laya-hailo10h
+  IMAGE: ghcr.io/cnuss/laya
   VERSION: 0.${{ github.run_number }}.${{ github.run_attempt }}+${{ github.run_id }}
   # Image tags cannot contain a plus sign.
   IMAGE_TAG: 0.${{ github.run_number }}.${{ github.run_attempt }}-${{ github.run_id }}
@@ -55,3 +55,30 @@ jobs:
         run: echo "\`$IMAGE:$IMAGE_TAG@$IMAGE_DIGEST\`" >> "$GITHUB_STEP_SUMMARY"
         env:
           IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+
+  macos:
+    runs-on: macos-26
+    permissions:
+      contents: write
+    env:
+      ARCHIVE: laya-macos-arm64.tar.gz
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo test --release --locked && cargo build --release --locked
+        working-directory: server
+      - name: Pack the executable with its licences
+        run: |
+          mkdir laya
+          cp server/target/release/laya laya/
+          server/collect_licences.sh laya/licenses
+          cp benchmarks/laya-0.7.1/LICENSE laya/licenses/laya-0.7.1
+          tar -czf "$ARCHIVE" laya
+      - name: Publish the archive
+        if: github.event_name == 'push'
+        run: |
+          gh release create "$IMAGE_TAG" "$ARCHIVE" --target "$GITHUB_SHA" --title "$VERSION" \
+            --notes "The server for Macs with Apple silicon." "--prerelease=$IS_PRERELEASE"
+          echo "\`$IMAGE_TAG/$ARCHIVE\` SHA-256 \`$(shasum -a 256 "$ARCHIVE" | cut -d ' ' -f 1)\`" >> "$GITHUB_STEP_SUMMARY"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IS_PRERELEASE: ${{ github.ref != 'refs/heads/main' }}

@@ -1,9 +1,11 @@
 [package]
-name = "laya-hailo10h"
+name = "laya"
 version = "0.0.0"
 edition = "2024"
 
 [dependencies]
+candle-core = "0.11.1"
+candle-nn = "0.11.1"
 memmap2 = "0.9"
 safetensors = "0.8"
 serde = "1"
@@ -13,3 +15,7 @@ tokenizers = "1"
 
 [build-dependencies]
 cc = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+candle-core = { version = "0.11.1", features = ["metal"] }
+candle-nn = { version = "0.11.1", features = ["metal"] }

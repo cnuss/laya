@@ -15,15 +15,11 @@ ENV CXXFLAGS=-I/hailort/include LD_LIBRARY_PATH=/hailort/lib
 ENV RUSTFLAGS="-L /hailort/lib -C link-arg=-Wl,--allow-shlib-undefined"
 RUN cargo test --release --locked && cargo build --release --locked
 # The executable contains these crates, and their licences require the notices.
-RUN mkdir /licenses && cp /hailort-source/hailort/LICENSE /licenses/hailort \
- && cargo tree --locked --edges normal --prefix none --no-dedupe --format '{p} | {l} | {r}' | grep -v '(/server)' | sort -u > /licenses/crates.txt \
- && cd /usr/local/cargo/registry/src/*/ \
- && find . -mindepth 2 -maxdepth 2 -type f \( -iname 'license*' -o -iname 'copying*' -o -iname 'notice*' \) \
-      -exec cp --parents {} /licenses/ \;
+RUN ./collect_licences.sh /licenses && cp /hailort-source/hailort/LICENSE /licenses/hailort
 
 FROM scratch
 # The prompt and the scoring follow Laya's code.
-COPY benchmarks/laya-0.7.1/LICENSE /licenses/laya
-COPY --from=server /server/target/release/laya-hailo10h /usr/local/bin/laya-hailo10h
+COPY benchmarks/laya-0.7.1/LICENSE /licenses/laya-0.7.1
+COPY --from=server /server/target/release/laya /usr/local/bin/laya
 COPY --from=server /licenses /licenses
-ENTRYPOINT ["/usr/local/bin/laya-hailo10h"]
+ENTRYPOINT ["/usr/local/bin/laya"]
