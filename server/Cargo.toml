@@ -1,0 +1,15 @@
+[package]
+name = "laya-hailo10h"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+memmap2 = "0.9"
+safetensors = "0.8"
+serde = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
+tiny_http = "0.12"
+tokenizers = "1"
+
+[build-dependencies]
+cc = "1"

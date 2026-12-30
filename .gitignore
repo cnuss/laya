@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+.DS_Store
+*.whl
+*.hef
+*.har
+*.onnx
+*.safetensors
+*.gguf
+*.npz
+benchmarks/laya-0.7.1/research/*_benchmark_results.json
