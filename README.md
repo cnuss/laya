@@ -68,16 +68,16 @@ They are also on disk, in `~/Library/Caches/laya` on a Mac and `~/.cache/laya` o
 The server only adds lines to them and never deletes one:
 
 - `history-2026-12-30.jsonl` has every question of every request, and again after each label you give.
-- `labeled-2026-12-30.jsonl` has the questions you label.
+- `labeled-2026-12-30.jsonl` has the questions that you or an LLM label.
 
 An answer goes into the files of the day you give it. `cat history-*.jsonl` puts all days in order.
 You can move old files away while the server is stopped, but keep those since the last new request:
 the next `id` follows from them.
 
 If an `id` and `question_id` are there more than once, the last line of the newest file is the valid
-one. A `label` of null means that you took the answer back. `label_history` has all answers that you
-gave to the question, oldest first, with their times, so you can see where you changed your mind. The
-files have everything that was sent to the server, as plain text.
+one. A `label` of null means that you took the answer back. `label_history` has all answers that
+the question was given, oldest first, each with its time and `labeled_by`, which is `person` or `llm`.
+The files have everything that was sent to the server, as plain text.
 
 A request can have a `link`, a web address where you can read more. The page shows it; the model does not
 read it.
@@ -88,10 +88,30 @@ A download has a line of JSON for each question: its state, Laya's answer, your 
 There is no login, so the page only opens on the machine of the server. From another machine, use a
 tunnel: `ssh -L 8080:localhost:8080 HOST`.
 
+### Let an LLM label
+
+The server has the page's functions as tools at `http://localhost:8080/mcp`, by the
+[Model Context Protocol](https://modelcontextprotocol.io/specification/2026-07-28), version 2026-07-28.
+Older clients cannot use it. For Claude Code:
+
+```sh
+claude mcp add --transport http laya \
+  http://localhost:8080/mcp
+```
+
+- `get_labeled_requests` has earlier labels, as examples.
+- `get_unlabeled_requests` has what is left to label, without Laya's answers, which an LLM would tend to
+  repeat.
+- `set_labels` adds labels. As on the page, each one is added to the files, and the newest one counts,
+  whoever gave it.
+
+The LLM reads what was sent to the server. If it does not run on your own machines, that goes to its
+provider. Like the page, the tools only answer on the machine of the server, or through the tunnel.
+
 ## Memory
 
-Laya itself remembers nothing. With `--memory 1`, the server looks for a similar request that you have
-answered and gives your answer to the model, next to the new state. It works from the next request on,
+Laya itself remembers nothing. With `--memory 1`, the server looks for a similar request that has a
+label and gives that label to the model, next to the new state. It works from the next request on,
 without training. It is off by default.
 
 - `--memory N` is how many past answers a question gets, at most. The most similar go first.

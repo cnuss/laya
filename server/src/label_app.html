@@ -165,7 +165,7 @@
   const make = (tag, className, text) => Object.assign(document.createElement(tag), {className, textContent: text ?? ""});
   const shown = value => typeof value === "string" ? value : JSON.stringify(value, null, 2);
 
-  let requests = new Map(), items = [], currentId = null, activeQuestion = null, server = null, saving = false, sourceWindow = null;
+  let requests = new Map(), items = [], currentId = null, activeQuestion = null, server = null, saving = false, saveCount = 0, shownLabels = "", sourceWindow = null;
 
   const current = () => requests.get(currentId);
   const questionsOf = request => Object.keys(request.questions);
@@ -206,15 +206,21 @@
   }
 
   async function refresh() {
-    const lastSeenId = Math.max(0, ...requests.keys());
+    const lastSeenId = Math.max(0, ...requests.keys()), saveCountBefore = saveCount;
     server = await call(`/history?after=${lastSeenId}`);
     const kept = new Set(server.ids);
     // A restarted server counts from 1 again.
     if (lastSeenId && Math.max(0, ...server.ids) < lastSeenId) { requests = new Map(); return refresh(); }
     const changed = server.requests.length > 0 || [...requests.keys()].some(id => !kept.has(id));
     for (const id of requests.keys()) if (!kept.has(id)) requests.delete(id);
-    for (const request of server.requests) requests.set(request.id, request);
-    if (!changed && items.length) return;
+    for (const request of server.requests) requests.set(request.id, {...request, labels: {}});
+    // An LLM can label at the same time. Labels from before the last save would undo it here.
+    const labels = JSON.stringify(server.labels), hasNewLabels = labels !== shownLabels && !saving && saveCount === saveCountBefore;
+    if (hasNewLabels || server.requests.length) {
+      for (const request of requests.values()) request.labels = {...server.labels[request.id]};
+      shownLabels = labels;
+    }
+    if (!changed && !hasNewLabels && items.length) return;
     items = [...requests.values()];
     if (!current()) goTo(items.find(openQuestion) ?? items[0]);
     draw();
@@ -238,7 +244,7 @@
     const count = questions => items.reduce((sum, request) => sum + questions(request).length, 0);
     const answers = count(answeredQuestions), done = items.filter(request => !openQuestion(request)).length;
     const you = make("span"), laya = make("span");
-    you.append(make("i", "swatch you"), make("b", "", done), ` of ${items.length} answered by you`);
+    you.append(make("i", "swatch you"), make("b", "", done), ` of ${items.length} answered`);
     laya.append(make("i", "swatch"), "Laya differs on ", make("b", "", count(differingQuestions)), ` of ${answers} answers`);
     element("tally").replaceChildren(you, ...(answers ? [laya] : []),
       make("span", "kept", server.folder ? `Saved in ${server.folder}`
@@ -277,7 +283,7 @@
     const pastAnswers = layaAnswer(request, question).memory;
     if (revealed && pastAnswers) {
       const words = Object.fromEntries(choicesOf(request, question).map(choice => [choice.label, choice.word]));
-      card.append(make("p", "memory", `Laya had your answers to similar events: ${pastAnswers.map(past => words[past.label]).join(", ")}`));
+      card.append(make("p", "memory", `Laya had these answers to similar events: ${pastAnswers.map(past => words[past.label]).join(", ")}`));
     }
     return card;
   }
@@ -328,6 +334,7 @@
   async function save(request, question, label) {
     if (saving) return;
     saving = true;
+    saveCount += 1;
     try {
       await call("/labels", {method: "POST", headers: {"Content-Type": "application/json"},
         body: JSON.stringify({id: request.id, question, label})});

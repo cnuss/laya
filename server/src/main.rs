@@ -5,12 +5,12 @@
 //!
 //! PATH is a model file compiled for the Hailo-10H, or a folder with the original weights.
 //! --tokens limits the prompt of the original weights.
-//! --max-history is how many answered requests are kept, for a person to label at `/`; 0 is off.
+//! --max-history is how many answered requests are kept, for a person to label at `/`, or an LLM at `/mcp`; 0 is off.
 //! --history-folder is where their copy on disk is; the default is `laya` in the user's cache folder.
-//! --memory is how many of a person's answers to similar requests the model gets with a new one; 0, the default, is off.
+//! --memory is how many labels of similar requests the model gets with a new one; 0, the default, is off.
 //! --memory-similarity is how much of their words they have in common, from 0 to 1.
 //!
-//! GET /health, POST /v1/systemone
+//! GET /health, POST /v1/systemone, POST /mcp
 #[cfg(target_os = "linux")]
 mod chip_encoder;
 #[cfg(target_os = "linux")]
@@ -18,12 +18,14 @@ mod compiled_laya;
 mod history;
 mod history_folder;
 mod laya;
+mod mcp;
 mod memory;
 mod original_laya;
 
-use history::History;
+use history::{History, LABELED_BY_PERSON};
 use history_folder::HistoryFolder;
 use laya::{AnswerError, Laya, ModelParts};
+use mcp::{McpHeaders, McpResponse};
 use memory::MemorySettings;
 use serde_json::{Value, json};
 use std::io::Read;
@@ -81,14 +83,15 @@ struct ErrorResponse {
     detail: String,
 }
 
-struct SuccessResponse {
+struct HttpResponse {
+    status: u16,
     content_type: &'static str,
     body: String,
 }
 
-impl From<Value> for SuccessResponse {
+impl From<Value> for HttpResponse {
     fn from(body: Value) -> Self {
-        Self { content_type: "application/json", body: body.to_string() }
+        Self { status: 200, content_type: "application/json", body: body.to_string() }
     }
 }
 
@@ -143,8 +146,36 @@ fn set_label(request: &mut Request, history: &mut History) -> Result<Value, Erro
         return Err(error_response(415, "the label has to be application/json"));
     }
     let submitted = read_json_body(request)?;
-    history.set_label(&submitted).map_err(|detail| error_response(422, detail))?;
+    history.set_label(&submitted, LABELED_BY_PERSON).map_err(|detail| error_response(422, detail))?;
     Ok(json!({"status": "ok"}))
+}
+
+/// Browsers name the website that a request comes from. Programs do not.
+fn is_from_another_website(request: &Request) -> bool {
+    let origin = header_value(request, "Origin");
+    !origin.is_empty() && origin.strip_prefix("http://") != Some(header_value(request, "Host"))
+}
+
+fn answer_mcp(request: &mut Request, history: &mut History) -> Result<HttpResponse, ErrorResponse> {
+    if is_from_another_website(request) {
+        return Err(error_response(403, "other websites may not use the tools"));
+    }
+    if !header_value(request, "Content-Type").starts_with("application/json") {
+        return Err(error_response(415, "the request has to be application/json"));
+    }
+    let McpResponse { status, body } = match read_json_body(request) {
+        Ok(message) => {
+            let headers = McpHeaders {
+                protocol_version: header_value(request, "MCP-Protocol-Version"),
+                method: header_value(request, "Mcp-Method"),
+                name: header_value(request, "Mcp-Name"),
+            };
+            mcp::response_to(&headers, &message, history)
+        }
+        Err(error) => mcp::parse_error(&error.detail),
+    };
+    let body = body.map_or_else(String::new, |body| body.to_string());
+    Ok(HttpResponse { status, content_type: "application/json", body })
 }
 
 fn response_to(
@@ -152,7 +183,7 @@ fn response_to(
     laya: &mut Laya,
     history: &mut History,
     memory: &MemorySettings,
-) -> Result<SuccessResponse, ErrorResponse> {
+) -> Result<HttpResponse, ErrorResponse> {
     let url = request.url().to_string();
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
     match (request.method().clone(), path) {
@@ -161,19 +192,22 @@ fn response_to(
             Ok(json!({"status": "ok", "model": laya.model_name(), "device": laya.device_name(), "memory": memory}).into())
         }
         (Method::Post, "/v1/systemone") => answer(request, laya, history, memory).map(Into::into),
-        (_, "/" | "/history" | "/history.jsonl" | "/labels") if !is_from_this_machine(request) => {
+        (_, "/" | "/history" | "/history.jsonl" | "/labels" | "/mcp") if !is_from_this_machine(request) => {
             Err(error_response(403, "the history can only be opened at localhost, on the machine of the server"))
         }
-        (Method::Get, "/") => Ok(SuccessResponse { content_type: "text/html; charset=utf-8", body: LABEL_APP.into() }),
+        (Method::Get, "/") => Ok(HttpResponse { status: 200, content_type: "text/html; charset=utf-8", body: LABEL_APP.into() }),
         (Method::Get, "/history") => {
             let last_seen_id = query.strip_prefix("after=").and_then(|id| id.parse().ok()).unwrap_or(0);
             Ok(history.requests_after(last_seen_id).into())
         }
-        (Method::Get, "/history.jsonl") => Ok(SuccessResponse {
+        (Method::Get, "/history.jsonl") => Ok(HttpResponse {
+            status: 200,
             content_type: "application/jsonl",
             body: history.training_lines(query == "labeled=true"),
         }),
         (Method::Post, "/labels") => set_label(request, history).map(Into::into),
+        (Method::Post, "/mcp") => answer_mcp(request, history),
+        (_, "/mcp") => Err(error_response(405, "the tools take POST requests")),
         _ => Err(error_response(404, "not found")),
     }
 }
@@ -220,9 +254,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     eprintln!("serving {} from {} on http://{}", laya.model_name(), laya.device_name(), server.server_addr());
     for mut request in server.incoming_requests() {
         let start = Instant::now();
-        let (status, SuccessResponse { content_type, body }) = match response_to(&mut request, &mut laya, &mut history, &arguments.memory) {
-            Ok(success) => (200, success),
-            Err(ErrorResponse { status, detail }) => (status, json!({"detail": detail}).into()),
+        let HttpResponse { status, content_type, body } = match response_to(&mut request, &mut laya, &mut history, &arguments.memory) {
+            Ok(success) => success,
+            Err(ErrorResponse { status, detail }) => HttpResponse { status, ..json!({"detail": detail}).into() },
         };
         let milliseconds = start.elapsed().as_secs_f64() * 1000.0;
         let content_type = Header::from_bytes("Content-Type", content_type).expect("a valid header");

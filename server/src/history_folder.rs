@@ -79,6 +79,12 @@ fn date_text(days_since_1970: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
+/// `2026-12-30 19:04 UTC`
+pub fn utc_text(unix_seconds: u64) -> String {
+    let minutes = unix_seconds % SECONDS_PER_DAY / 60;
+    format!("{} {:02}:{:02} UTC", date_text(unix_seconds / SECONDS_PER_DAY), minutes / 60, minutes % 60)
+}
+
 fn is_date(text: &str) -> bool {
     let has_date_shape = |(index, byte): (usize, u8)| if index == 4 || index == 7 { byte == b'-' } else { byte.is_ascii_digit() };
     text.len() == 10 && text.bytes().enumerate().all(has_date_shape)
@@ -176,6 +182,7 @@ mod tests {
     fn dates_are_those_of_the_calendar() {
         let dates = [0, 11_016, 19_782, 19_783, 20_817, 20_818].map(date_text);
         assert_eq!(dates, ["1970-01-01", "2000-02-29", "2024-02-29", "2024-03-01", "2026-12-30", "2026-12-31"]);
+        assert_eq!(utc_text(20_817 * SECONDS_PER_DAY + 68_699), "2026-12-30 19:04 UTC");
     }
 
     #[test]

@@ -1,5 +1,5 @@
-//! The last requests, with their answers and the labels that a person gives them.
-use crate::history_folder::HistoryFolder;
+//! The last requests, with their answers and the labels that a person or an LLM gives them.
+use crate::history_folder::{HistoryFolder, utc_text};
 use crate::laya::{OptionStates, json_text};
 use crate::memory::{
     ModelAnswers, PastAnswer, have_common_partition, is_seen_the_same_way, partition_names, word_similarity, words,
@@ -11,6 +11,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// The model reads at most 512 tokens, so larger requests are of no use here.
 const MAX_KEPT_REQUEST_BYTES: usize = 64 << 10;
 const MAX_LINK_BYTES: usize = 2048;
+/// An LLM's client cuts off or refuses a longer list.
+const MAX_LISTED_BYTES: usize = 48 << 10;
+
+pub const LABELED_BY_PERSON: &str = "person";
+pub const LABELED_BY_LLM: &str = "llm";
 
 struct AnsweredRequest {
     id: u64,
@@ -27,7 +32,7 @@ struct AnsweredRequest {
     option_states: OptionStates,
     /// By question.
     labels: Map<String, Value>,
-    /// Every label that a question had, oldest first, with its time. Null is a label that was taken away.
+    /// Every label that a question had, oldest first, with its time and who gave it. Null is a label that was taken away.
     label_history: HashMap<String, Vec<Value>>,
 }
 
@@ -59,6 +64,20 @@ fn unix_seconds_now() -> u64 {
 }
 
 impl AnsweredRequest {
+    fn listed(&self, details: Value) -> Value {
+        let mut listed = json!({
+            "id": self.id,
+            "received": utc_text(self.unix_seconds),
+            "partitions": self.partitions,
+            "state": self.state,
+            "link": self.link,
+        });
+        if let (Value::Object(listed), Value::Object(details)) = (&mut listed, details) {
+            listed.extend(details);
+        }
+        listed
+    }
+
     fn training_line(&self, question_id: &str) -> String {
         let line = json!({
             "id": self.id,
@@ -147,7 +166,7 @@ impl History {
         })
     }
 
-    /// Labels are a person's work: labeled requests go last.
+    /// Labels are work: labeled requests go last.
     fn drop_one(&mut self) {
         let oldest_without_label = self.requests.iter().position(|kept| kept.labels.is_empty());
         self.requests.remove(oldest_without_label.unwrap_or(0));
@@ -238,14 +257,17 @@ impl History {
             .collect()
     }
 
-    /// The ids of all kept requests, and the contents of those after `last_seen_id`.
+    /// The ids and labels of all kept requests, and the contents of those after `last_seen_id`.
     pub fn requests_after(&self, last_seen_id: u64) -> Value {
         let new_requests = self.requests.iter().filter(|kept| kept.id > last_seen_id);
+        let labeled = self.requests.iter().filter(|kept| !kept.labels.is_empty());
+        let labels: Map<String, Value> = labeled.map(|kept| (kept.id.to_string(), kept.labels.clone().into())).collect();
         json!({
             "model": self.model,
             "max_history": self.max_requests,
             "folder": self.folder.as_ref().map(|folder| folder.path().display().to_string()),
             "ids": self.requests.iter().map(|kept| kept.id).collect::<Vec<_>>(),
+            "labels": labels,
             "requests": new_requests.map(|kept| json!({
                 "id": kept.id,
                 "time": kept.unix_seconds,
@@ -254,13 +276,47 @@ impl History {
                 "link": kept.link,
                 "answers": kept.answers,
                 "answers_with_memory": kept.answers_with_memory,
-                "labels": kept.labels,
             })).collect::<Vec<_>>(),
         })
     }
 
-    /// A null label takes the label away.
-    pub fn set_label(&mut self, submitted: &Value) -> Result<(), String> {
+    /// The first `max_count` of `listed`, but no more than an LLM's client takes; at least one.
+    fn listed_requests(listed: impl Iterator<Item = Value>, max_count: usize) -> Vec<Value> {
+        let mut listed_bytes = 0;
+        let fits = |request: &Value| {
+            let is_first = listed_bytes == 0;
+            listed_bytes += request.to_string().len();
+            is_first || listed_bytes <= MAX_LISTED_BYTES
+        };
+        listed.take(max_count).take_while(fits).collect()
+    }
+
+    /// For an LLM to label, oldest first, without the model's answers: it would tend to repeat them.
+    pub fn unlabeled_requests(&self, after_id: u64, max_count: usize) -> Value {
+        let is_unlabeled = |kept: &&AnsweredRequest| {
+            kept.id > after_id && kept.questions.keys().any(|question_id| !kept.labels.contains_key(question_id))
+        };
+        let unlabeled = self.requests.iter().filter(is_unlabeled);
+        let count = unlabeled.clone().count();
+        let requests = Self::listed_requests(
+            unlabeled.map(|kept| {
+                let questions = kept.questions.iter().filter(|(question_id, _)| !kept.labels.contains_key(*question_id));
+                let questions: Map<String, Value> = questions.map(|(id, question)| (id.clone(), question.clone())).collect();
+                kept.listed(json!({"questions": questions}))
+            }),
+            max_count,
+        );
+        json!({"unlabeled_after_these": count - requests.len(), "requests": requests})
+    }
+
+    /// Newest first.
+    pub fn labeled_requests(&self, max_count: usize) -> Value {
+        let labeled = self.requests.iter().rev().filter(|kept| !kept.labels.is_empty());
+        json!({"requests": Self::listed_requests(labeled.map(|kept| kept.listed(json!({"labels": kept.labels}))), max_count)})
+    }
+
+    /// Adds to what is on disk; the newest label counts. A null label takes the label away.
+    pub fn set_label(&mut self, submitted: &Value, labeled_by: &str) -> Result<(), String> {
         let id = submitted["id"].as_u64().ok_or("the label needs the 'id' of a request")?;
         let question_id = submitted["question"].as_str().ok_or("the label needs a 'question'")?;
         let index = self.requests.iter().position(|kept| kept.id == id).ok_or("this request is no longer in the history")?;
@@ -277,12 +333,12 @@ impl History {
             _ => return Err("the question has no such answer".into()),
         }
         if replaced_label != submitted["label"] {
-            let given_label = json!({"label": submitted["label"], "time": unix_seconds_now()});
+            let given_label = json!({"label": submitted["label"], "time": unix_seconds_now(), "labeled_by": labeled_by});
             kept.label_history.entry(question_id.into()).or_default().push(given_label);
         }
         let line = kept.training_line(question_id);
         let stored = self.folder.as_ref().map_or(Ok(()), |folder| folder.append(unix_seconds_now(), &line, &line));
-        stored.map_err(|error| format!("the answer is only in memory: {error}"))
+        stored.map_err(|error| format!("the label is only in memory: {error}"))
     }
 
     /// One line of JSON for each question. `option_states` is what the scorer read: a row for each option, in
@@ -314,7 +370,7 @@ mod tests {
     fn labeled_requests_are_dropped_last() {
         let mut history = History::new(2, "laya", "cpu", None).unwrap();
         ["first", "first", "second"].map(|event| add(&mut history, event));
-        history.set_label(&json!({"id": 1, "question": "kind", "label": "problem"})).unwrap();
+        history.set_label(&json!({"id": 1, "question": "kind", "label": "problem"}), LABELED_BY_PERSON).unwrap();
         add(&mut history, "third");
         assert_eq!(history.requests_after(0)["ids"], json!([1, 3]));
         assert_eq!(history.requests_after(1)["requests"][0]["state"]["event"], "third");
@@ -324,14 +380,14 @@ mod tests {
     fn labels_are_checked_and_exported() {
         let mut history = History::new(2, "laya", "cpu", None).unwrap();
         add(&mut history, "first");
-        assert!(history.set_label(&json!({"id": 1, "question": "kind", "label": "other"})).is_err());
-        assert!(history.set_label(&json!({"id": 1, "question": "kind", "label": 1})).is_err());
-        assert!(history.set_label(&json!({"id": 2, "question": "kind", "label": "news"})).is_err());
-        history.set_label(&json!({"id": 1, "question": "kind", "label": "problem"})).unwrap();
+        assert!(history.set_label(&json!({"id": 1, "question": "kind", "label": "other"}), LABELED_BY_PERSON).is_err());
+        assert!(history.set_label(&json!({"id": 1, "question": "kind", "label": 1}), LABELED_BY_PERSON).is_err());
+        assert!(history.set_label(&json!({"id": 2, "question": "kind", "label": "news"}), LABELED_BY_PERSON).is_err());
+        history.set_label(&json!({"id": 1, "question": "kind", "label": "problem"}), LABELED_BY_PERSON).unwrap();
         let line: Value = serde_json::from_str(history.training_lines(true).trim()).unwrap();
         assert_eq!((&line["label"], &line["option_states"]), (&json!("problem"), &json!([[0.5], [0.25]])));
         assert_eq!(history.training_lines(false).lines().count(), 2);
-        history.set_label(&json!({"id": 1, "question": "kind", "label": null})).unwrap();
+        history.set_label(&json!({"id": 1, "question": "kind", "label": null}), LABELED_BY_PERSON).unwrap();
         assert_eq!(history.training_lines(true), "");
     }
 
@@ -348,7 +404,7 @@ mod tests {
         let mut history = restarted(3, "cpu");
         assert!(HistoryFolder::open(path.clone()).is_err());
         ["first", "second", "third"].map(|event| add(&mut history, event));
-        history.set_label(&json!({"id": 1, "question": "kind", "label": "problem"})).unwrap();
+        history.set_label(&json!({"id": 1, "question": "kind", "label": "problem"}), LABELED_BY_PERSON).unwrap();
         let downloaded = history.training_lines(false);
         drop(history);
 
@@ -366,7 +422,7 @@ mod tests {
         let mut history = restarted(9, "metal");
         assert_eq!(history.requests_after(0)["ids"], json!([1, 2, 3, 4]));
         for label in [json!("news"), json!("news"), Value::Null] {
-            history.set_label(&json!({"id": 1, "question": "kind", "label": label})).unwrap();
+            history.set_label(&json!({"id": 1, "question": "kind", "label": label}), LABELED_BY_PERSON).unwrap();
         }
         add(&mut history, "fifth");
         let downloaded = history.training_lines(false);
@@ -402,7 +458,7 @@ mod tests {
         };
         assert!(past(&history, 0.1, 9).is_empty());
         for id in 1..=3 {
-            history.set_label(&json!({"id": id, "question": "kind", "label": "news"})).unwrap();
+            history.set_label(&json!({"id": id, "question": "kind", "label": "news"}), LABELED_BY_PERSON).unwrap();
         }
         assert_eq!(past(&history, 0.1, 9), [("kind".to_string(), vec![1, 2])]);
         assert_eq!(past(&history, 0.1, 1), [("kind".to_string(), vec![1])]);
@@ -429,7 +485,7 @@ mod tests {
             history.add(&in_partitions(partitions), model_answers);
         }
         for id in 1..=2 {
-            history.set_label(&json!({"id": id, "question": "kind", "label": "news"})).unwrap();
+            history.set_label(&json!({"id": id, "question": "kind", "label": "news"}), LABELED_BY_PERSON).unwrap();
         }
         drop(history);
         let history = restarted();
