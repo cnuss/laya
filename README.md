@@ -28,6 +28,9 @@ docker rm $container
 ./laya --model laya-hailo10h.safetensors --port 8080
 ```
 
+The Linux image also runs as a container. It does not have HailoRT, because that has to match the host's
+driver: mount the host's `libhailort.so` where the loader finds it, and pass the Hailo device in.
+
 The image also has a `darwin/arm64` platform, with the executable of the archive, for tools that take
 Mac programs from a registry. Docker cannot run it.
 

@@ -17,7 +17,11 @@ RUN cargo test --release --locked && cargo build --release --locked
 # The executable contains these crates, and their licences require the notices.
 RUN ./collect_licences.sh /licenses && cp /hailort-source/hailort/LICENSE /licenses/hailort
 
-FROM scratch
+# The host's libhailort needs these libraries. It is not here because it has to match the host's driver.
+FROM debian:trixie-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libcap2 libgcc-s1 libstdc++6 libudev1 libusb-1.0-0 \
+ && rm -rf /var/lib/apt/lists/*
 # The prompt and the scoring follow Laya's code.
 COPY benchmarks/laya-0.7.1/LICENSE /licenses/laya-0.7.1
 COPY --from=server /server/target/release/laya /usr/local/bin/laya
