@@ -7,6 +7,7 @@ use crate::history::History;
 use crate::laya::{AnswerError, Laya, OptionStates, json_text};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeSet, HashSet};
+use std::sync::Mutex;
 
 /// Of 1; how much the probabilities of two answers have in common.
 const MIN_SHARED_PROBABILITY: f64 = 0.8;
@@ -104,7 +105,7 @@ fn state_with_past_answers(state: &Value, past_answers: &[PastAnswer]) -> Value 
 /// The response, and what the history keeps. A request can have its own `memory`, the most past answers it gets.
 pub fn answer(
     laya: &mut Laya,
-    history: &History,
+    history: &Mutex<History>,
     settings: &MemorySettings,
     request: &Value,
 ) -> Result<(Value, ModelAnswers), AnswerError> {
@@ -120,8 +121,12 @@ pub fn answer(
     if max_past_answers == 0 {
         return Ok((response, answers));
     }
-    let past_answers_by_question =
-        history.similar_past_answers(request, &answers.without_memory, max_past_answers, settings.min_similarity);
+    let past_answers_by_question = history.lock().expect("the history is intact").similar_past_answers(
+        request,
+        &answers.without_memory,
+        max_past_answers,
+        settings.min_similarity,
+    );
     for (question_id, past_answers) in past_answers_by_question {
         let question = &request["questions"][&question_id];
         let mut states = (1..=past_answers.len()).rev().map(|count| {

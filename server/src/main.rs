@@ -30,6 +30,7 @@ use memory::MemorySettings;
 use serde_json::{Value, json};
 use std::io::Read;
 use std::path::Path;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 use tiny_http::{Header, Method, Request, Response, Server};
 
@@ -125,9 +126,9 @@ fn is_from_this_machine(request: &Request) -> bool {
 fn answer(
     request: &mut Request,
     laya: &mut Laya,
-    history: &mut History,
+    history: &Mutex<History>,
     memory: &MemorySettings,
-) -> Result<Value, ErrorResponse> {
+) -> Result<HttpResponse, ErrorResponse> {
     let parsed = read_json_body(request)?;
     let (body, model_answers) = memory::answer(laya, history, memory, &parsed).map_err(|error| match error {
         AnswerError::InvalidRequest(detail) => error_response(422, detail),
@@ -136,16 +137,17 @@ fn answer(
             error_response(500, "inference failed")
         }
     })?;
-    history.add(&parsed, model_answers);
-    Ok(body)
+    history.lock().expect("the history is intact").add(&parsed, model_answers);
+    Ok(body.into())
 }
 
-fn set_label(request: &mut Request, history: &mut History) -> Result<Value, ErrorResponse> {
+fn set_label(request: &mut Request, history: &Mutex<History>) -> Result<Value, ErrorResponse> {
     // Browsers do not let other websites send this type.
     if header_value(request, "Content-Type") != "application/json" {
         return Err(error_response(415, "the label has to be application/json"));
     }
     let submitted = read_json_body(request)?;
+    let mut history = history.lock().expect("the history is intact");
     history.set_label(&submitted, LABELED_BY_PERSON).map_err(|detail| error_response(422, detail))?;
     Ok(json!({"status": "ok"}))
 }
@@ -156,7 +158,7 @@ fn is_from_another_website(request: &Request) -> bool {
     !origin.is_empty() && origin.strip_prefix("http://") != Some(header_value(request, "Host"))
 }
 
-fn answer_mcp(request: &mut Request, history: &mut History) -> Result<HttpResponse, ErrorResponse> {
+fn answer_mcp(request: &mut Request, history: &Mutex<History>) -> Result<HttpResponse, ErrorResponse> {
     if is_from_another_website(request) {
         return Err(error_response(403, "other websites may not use the tools"));
     }
@@ -170,7 +172,7 @@ fn answer_mcp(request: &mut Request, history: &mut History) -> Result<HttpRespon
                 method: header_value(request, "Mcp-Method"),
                 name: header_value(request, "Mcp-Name"),
             };
-            mcp::response_to(&headers, &message, history)
+            mcp::response_to(&headers, &message, &mut history.lock().expect("the history is intact"))
         }
         Err(error) => mcp::parse_error(&error.detail),
     };
@@ -178,37 +180,50 @@ fn answer_mcp(request: &mut Request, history: &mut History) -> Result<HttpRespon
     Ok(HttpResponse { status, content_type: "application/json", body })
 }
 
-fn response_to(
+fn is_for_the_model(request: &Request) -> bool {
+    *request.method() == Method::Post && request.url().split('?').next() == Some("/v1/systemone")
+}
+
+fn response_without_model(
     request: &mut Request,
-    laya: &mut Laya,
-    history: &mut History,
-    memory: &MemorySettings,
+    history: &Mutex<History>,
+    health: &Value,
 ) -> Result<HttpResponse, ErrorResponse> {
     let url = request.url().to_string();
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
     match (request.method().clone(), path) {
-        (Method::Get, "/health") => {
-            let memory = memory.max_past_answers;
-            Ok(json!({"status": "ok", "model": laya.model_name(), "device": laya.device_name(), "memory": memory}).into())
-        }
-        (Method::Post, "/v1/systemone") => answer(request, laya, history, memory).map(Into::into),
+        (Method::Get, "/health") => Ok(health.clone().into()),
         (_, "/" | "/history" | "/history.jsonl" | "/labels" | "/mcp") if !is_from_this_machine(request) => {
             Err(error_response(403, "the history can only be opened at localhost, on the machine of the server"))
         }
         (Method::Get, "/") => Ok(HttpResponse { status: 200, content_type: "text/html; charset=utf-8", body: LABEL_APP.into() }),
         (Method::Get, "/history") => {
             let last_seen_id = query.strip_prefix("after=").and_then(|id| id.parse().ok()).unwrap_or(0);
-            Ok(history.requests_after(last_seen_id).into())
+            Ok(history.lock().expect("the history is intact").requests_after(last_seen_id).into())
         }
         (Method::Get, "/history.jsonl") => Ok(HttpResponse {
             status: 200,
             content_type: "application/jsonl",
-            body: history.training_lines(query == "labeled=true"),
+            body: history.lock().expect("the history is intact").training_lines(query == "labeled=true"),
         }),
         (Method::Post, "/labels") => set_label(request, history).map(Into::into),
         (Method::Post, "/mcp") => answer_mcp(request, history),
         (_, "/mcp") => Err(error_response(405, "the tools take POST requests")),
         _ => Err(error_response(404, "not found")),
+    }
+}
+
+fn respond(request: Request, start: Instant, result: Result<HttpResponse, ErrorResponse>) {
+    let HttpResponse { status, content_type, body } = result.unwrap_or_else(|ErrorResponse { status, detail }| HttpResponse {
+        status,
+        ..json!({"detail": detail}).into()
+    });
+    let milliseconds = start.elapsed().as_secs_f64() * 1000.0;
+    let content_type = Header::from_bytes("Content-Type", content_type).expect("a valid header");
+    let duration = Header::from_bytes("X-Inference-Time-Ms", format!("{milliseconds:.2}")).expect("a valid header");
+    let response = Response::from_data(body).with_status_code(status).with_header(content_type).with_header(duration);
+    if let Err(error) = request.respond(response) {
+        eprintln!("the client left before its response: {error}");
     }
 }
 
@@ -249,22 +264,36 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     };
     let mut laya = Laya::new(model_parts)?;
     let history_folder = open_history_folder(&arguments)?;
-    let mut history = History::new(arguments.max_history, laya.model_name(), laya.device_name(), history_folder)?;
+    let history = History::new(arguments.max_history, laya.model_name(), laya.device_name(), history_folder)?;
+    let history = Arc::new(Mutex::new(history));
+    let health = json!({
+        "status": "ok",
+        "model": laya.model_name(),
+        "device": laya.device_name(),
+        "memory": arguments.memory.max_past_answers,
+    });
     let server = Server::http(format!("{}:{}", arguments.host, arguments.port))?;
     eprintln!("serving {} from {} on http://{}", laya.model_name(), laya.device_name(), server.server_addr());
-    for mut request in server.incoming_requests() {
-        let start = Instant::now();
-        let HttpResponse { status, content_type, body } = match response_to(&mut request, &mut laya, &mut history, &arguments.memory) {
-            Ok(success) => success,
-            Err(ErrorResponse { status, detail }) => HttpResponse { status, ..json!({"detail": detail}).into() },
-        };
-        let milliseconds = start.elapsed().as_secs_f64() * 1000.0;
-        let content_type = Header::from_bytes("Content-Type", content_type).expect("a valid header");
-        let duration = Header::from_bytes("X-Inference-Time-Ms", format!("{milliseconds:.2}")).expect("a valid header");
-        let response = Response::from_data(body).with_status_code(status).with_header(content_type).with_header(duration);
-        if let Err(error) = request.respond(response) {
-            eprintln!("the client left before its response: {error}");
+
+    // The model answers one request at a time. Everything else is answered meanwhile.
+    let (model_queue, model_requests) = mpsc::channel::<Request>();
+    let shared_history = Arc::clone(&history);
+    std::thread::spawn(move || {
+        for mut request in server.incoming_requests() {
+            if is_for_the_model(&request) {
+                model_queue.send(request).expect("the process ends with the model's thread");
+                continue;
+            }
+            let start = Instant::now();
+            let result = response_without_model(&mut request, &shared_history, &health);
+            respond(request, start, result);
         }
+    });
+    // On the main thread, so that the process ends if the model panics.
+    for mut request in model_requests {
+        let start = Instant::now();
+        let result = answer(&mut request, &mut laya, &history, &arguments.memory);
+        respond(request, start, result);
     }
-    Ok(())
+    Err("the server no longer receives requests".into())
 }
