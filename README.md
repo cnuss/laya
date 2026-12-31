@@ -50,7 +50,9 @@ curl localhost:8080/v1/systemone -d '{
     "criteria": {"sports": "sports", "business": "business and economy"}}}}'
 ```
 
-The original weights read 512 tokens, or fewer with `--tokens`. The compiled model reads 256. Longer
+The original weights read 512 tokens, the length they were trained with. `--tokens` sets another limit, up to
+8192. A long input takes much more memory, and text that has nothing to do with the question draws the answer
+to itself, so keep the state short. The compiled model reads 256. Longer
 states are cut, and a question whose options do not fit is refused.
 
 The compiled network adds Laya's embedding for `choice` questions to every question. With it, the

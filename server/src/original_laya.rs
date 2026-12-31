@@ -277,17 +277,19 @@ fn limited_temperature(temperature: &Value) -> Option<Value> {
     temperature.as_f64().map(|temperature| temperature.clamp(TEMPERATURE_RANGE.0, TEMPERATURE_RANGE.1).into())
 }
 
-/// `tokens` is the longest prompt to read; the default is the model's own limit.
+/// `tokens` is the longest prompt to read. The default is the length the model was trained with; the encoder can take more.
 pub fn load(folder: &Path, tokens: Option<usize>) -> Result<ModelParts<'static>, String> {
     let decision_config = read_json(&folder.join("rl_agent_config.json"))?;
-    let longest_prompt = unsigned(&decision_config, "max_len")?;
+    let trained_prompt = unsigned(&decision_config, "max_len")?;
     let max_question_tokens = unsigned(&decision_config, "head_max_len")?;
-    let tokens = tokens.unwrap_or(longest_prompt);
+    let encoder_path = folder.join("encoder/config.json");
+    let longest_prompt = unsigned(&read_json(&encoder_path)?, "max_position_embeddings")?;
+    let tokens = tokens.unwrap_or(trained_prompt);
     if tokens <= max_question_tokens || tokens > longest_prompt {
         return Err(format!("--tokens has to be from {} to {longest_prompt} for this model", max_question_tokens + 1));
     }
     let head_layers = unsigned(&decision_config, "head_layers")?;
-    let encoder_config = read_encoder_config(&folder.join("encoder/config.json"))?;
+    let encoder_config = read_encoder_config(&encoder_path)?;
     let hidden = encoder_config.hidden;
     let temperature_by_type: Map<String, Value> = QUESTION_TYPES
         .iter()

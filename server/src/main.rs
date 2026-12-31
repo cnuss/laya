@@ -4,7 +4,7 @@
 //!          [--history-folder FOLDER] [--memory N] [--memory-similarity 0.5]
 //!
 //! PATH is a model file compiled for the Hailo-10H, or a folder with the original weights.
-//! --tokens limits the prompt of the original weights.
+//! --tokens is the longest prompt that the original weights read; the default is 512, which they were trained with.
 //! --max-history is how many answered requests are kept, for a person to label at `/`, or an LLM at `/mcp`; 0 is off.
 //! --history-folder is where their copy on disk is; the default is `laya` in the user's cache folder.
 //! --memory is how many labels of similar requests the model gets with a new one; 0, the default, is off.
